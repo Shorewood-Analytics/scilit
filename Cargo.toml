@@ -1,0 +1,10 @@
+[package]
+name = "scilit"
+version = "0.1.0"
+edition = "2024"
+description = "scilit"
+
+[dependencies]
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
