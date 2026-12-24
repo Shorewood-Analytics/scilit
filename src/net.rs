@@ -29,6 +29,11 @@ pub enum Service {
     OpenLibrary,
     /// icite.od.nih.gov: citation counts and links between PubMed records.
     ICite,
+    /// pmc-oa-opendata.s3.amazonaws.com: the open full texts of PubMed Central, which the
+    /// National Library of Medicine keeps there for programs to fetch.
+    PmcCloud,
+    /// api.opencitations.net: open links from citing to cited works.
+    OpenCitations,
 }
 
 impl Service {
@@ -55,6 +60,8 @@ impl Service {
             Self::EuropePmc => "Europe PMC",
             Self::OpenLibrary => "Open Library",
             Self::ICite => "iCite",
+            Self::PmcCloud => "PubMed Central",
+            Self::OpenCitations => "OpenCitations",
         }
     }
 
@@ -68,14 +75,17 @@ impl Service {
             Self::EuropePmc => "https://www.ebi.ac.uk/europepmc/webservices/rest",
             Self::OpenLibrary => "https://openlibrary.org",
             Self::ICite => "https://icite.od.nih.gov/api",
+            Self::PmcCloud => "https://pmc-oa-opendata.s3.amazonaws.com",
+            Self::OpenCitations => "https://api.opencitations.net/index/v2",
         }
     }
 
     /// The shortest time between the starts of two requests, in milliseconds, without and with a
     /// key. Each stays under what the service publishes: OpenAlex 10 a second (asked 5 a second
     /// here, 20 with a key), NCBI 3 a second (10 with a key), Crossref 1 list a second on its
-    /// public pool, Open Library 1 a second. iCite publishes no limit and is asked less than
-    /// twice a second.
+    /// public pool, Open Library 1 a second, OpenCitations 180 a minute. iCite and the open-data
+    /// store of PubMed Central publish no limit: the first is asked less than twice a second,
+    /// the second at most seven times.
     #[must_use]
     pub fn gap_ms(self, keyed: bool) -> u64 {
         match (self, keyed) {
@@ -86,6 +96,8 @@ impl Service {
             (Self::PubMed, true) => 110,
             (Self::EuropePmc, _) => 140,
             (Self::ICite, _) => 600,
+            (Self::PmcCloud, _) => 150,
+            (Self::OpenCitations, _) => 400,
         }
     }
 
@@ -95,7 +107,8 @@ impl Service {
         match self {
             Self::OpenAlex => 6,
             Self::EuropePmc => 4,
-            Self::PubMed => 3,
+            Self::PubMed | Self::PmcCloud => 3,
+            Self::OpenCitations => 2,
             Self::Crossref | Self::OpenLibrary | Self::ICite => 1,
         }
     }
@@ -151,7 +164,11 @@ impl Settings {
             Service::OpenAlex => self.openalex_key.is_some(),
             Service::PubMed => self.ncbi_key.is_some(),
             Service::Crossref => self.contact.is_some(),
-            Service::EuropePmc | Service::OpenLibrary | Service::ICite => false,
+            Service::EuropePmc
+            | Service::OpenLibrary
+            | Service::ICite
+            | Service::PmcCloud
+            | Service::OpenCitations => false,
         }
     }
 
@@ -169,7 +186,11 @@ impl Settings {
                 pair("email", &self.contact),
             ],
             Service::Crossref => vec![pair("mailto", &self.contact)],
-            Service::EuropePmc | Service::OpenLibrary | Service::ICite => Vec::new(),
+            Service::EuropePmc
+            | Service::OpenLibrary
+            | Service::ICite
+            | Service::PmcCloud
+            | Service::OpenCitations => Vec::new(),
         };
         pairs.into_iter().flatten().collect()
     }
@@ -271,6 +292,8 @@ impl fmt::Debug for Net {
 
 /// The largest answer that is read, in bytes. A page of 100 works from OpenAlex is under 1 MB.
 pub const LARGEST: usize = 24 * 1024 * 1024;
+/// The most bytes taken for a file: what the library is willing to keep.
+pub const LARGEST_FILE: usize = crate::store::LARGEST_FILE;
 const TRIES: u32 = 3;
 /// How long a pause that a service asks for is sat out, unless [`Net::set_patience`] says
 /// otherwise. A longer one ends the request with [`Error::Limited`].
@@ -278,13 +301,15 @@ const PATIENCE_S: u64 = 20;
 /// No pause is booked for longer than this, whatever a service says.
 const LONGEST_HOLD_S: u64 = 120;
 
-const ALL: [Service; 6] = [
+const ALL: [Service; 8] = [
     Service::OpenAlex,
     Service::Crossref,
     Service::PubMed,
     Service::EuropePmc,
     Service::OpenLibrary,
     Service::ICite,
+    Service::PmcCloud,
+    Service::OpenCitations,
 ];
 
 impl Net {
@@ -391,6 +416,35 @@ impl Net {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<String> {
+        let bytes = self.ask(service, path, query, LARGEST).await?;
+        String::from_utf8(bytes).map_err(|_| Error::Unreadable {
+            service: service.name().to_owned(),
+            why: "it is not text in UTF-8".to_owned(),
+        })
+    }
+
+    /// Asks `service` for `path` with `query` and gives the answer byte for byte: for a file
+    /// such as a PDF. Up to [`LARGEST_FILE`] bytes are taken, the most the library keeps.
+    ///
+    /// # Errors
+    /// When the service cannot be reached, refuses, asks for fewer requests three times in a
+    /// row, or sends more than that.
+    pub async fn bytes(
+        &self,
+        service: Service,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Vec<u8>> {
+        self.ask(service, path, query, LARGEST_FILE).await
+    }
+
+    async fn ask(
+        &self,
+        service: Service,
+        path: &str,
+        query: &[(&str, String)],
+        limit: usize,
+    ) -> Result<Vec<u8>> {
         if !path.starts_with('/')
             || path.contains("..")
             || path.contains(['?', '#', '\\'])
@@ -407,7 +461,7 @@ impl Net {
             .collect();
         let started = Instant::now();
         let result = match &self.inner.wire {
-            Wire::Canned(canned) => canned(service, path, &pairs).map(|t| (200, t)),
+            Wire::Canned(canned) => canned(service, path, &pairs).map(|t| (200, t.into_bytes())),
             Wire::Live(http) => {
                 pairs.extend(
                     self.inner
@@ -416,13 +470,14 @@ impl Net {
                         .into_iter()
                         .map(|(k, v)| (k.to_owned(), v)),
                 );
-                self.send(http, service.base(), service, path, &pairs).await
+                self.send(http, service.base(), service, path, &pairs, limit)
+                    .await
             }
             #[cfg(test)]
-            Wire::Local(http, base) => self.send(http, base, service, path, &pairs).await,
+            Wire::Local(http, base) => self.send(http, base, service, path, &pairs, limit).await,
         };
         let (status, bytes) = match &result {
-            Ok((status, text)) => (*status, text.len()),
+            Ok((status, body)) => (*status, body.len()),
             Err(Error::Refused { status, .. }) => (*status, 0),
             Err(Error::Limited { .. }) => (429, 0),
             Err(_) => (0, 0),
@@ -438,7 +493,7 @@ impl Net {
                 ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 bytes,
             });
-        result.map(|(_, text)| text)
+        result.map(|(_, body)| body)
     }
 
     async fn send(
@@ -448,7 +503,8 @@ impl Net {
         service: Service,
         path: &str,
         pairs: &[(String, String)],
-    ) -> Result<(u16, String)> {
+        limit: usize,
+    ) -> Result<(u16, Vec<u8>)> {
         let name = service.name().to_owned();
         let lane = self
             .inner
@@ -481,7 +537,9 @@ impl Net {
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.trim().parse::<u64>().ok());
                     match status {
-                        200..=299 => return read(answer, &name).await.map(|t| (status, t)),
+                        200..=299 => {
+                            return read(answer, &name, limit).await.map(|t| (status, t));
+                        }
                         429 => {
                             let s = asked.unwrap_or(2 << attempt);
                             last = Error::Limited {
@@ -540,16 +598,16 @@ impl Net {
     }
 }
 
-/// Reads an answer to its end, but never more than [`LARGEST`] bytes, counted after unpacking.
-async fn read(mut answer: reqwest::Response, name: &str) -> Result<String> {
+/// Reads an answer to its end, but never more than `limit` bytes, counted after unpacking.
+async fn read(mut answer: reqwest::Response, name: &str, limit: usize) -> Result<Vec<u8>> {
     let mut body: Vec<u8> = Vec::new();
     loop {
         match answer.chunk().await {
             Ok(Some(chunk)) => {
-                if body.len() + chunk.len() > LARGEST {
+                if body.len() + chunk.len() > limit {
                     return Err(Error::TooLarge {
                         service: name.to_owned(),
-                        limit: LARGEST,
+                        limit,
                     });
                 }
                 body.extend_from_slice(&chunk);
@@ -563,10 +621,7 @@ async fn read(mut answer: reqwest::Response, name: &str) -> Result<String> {
             }
         }
     }
-    String::from_utf8(body).map_err(|_| Error::Unreadable {
-        service: name.to_owned(),
-        why: "it is not text in UTF-8".to_owned(),
-    })
+    Ok(body)
 }
 
 /// Why a request failed, in plain words and without the address, which may hold a key.
@@ -775,6 +830,27 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(e, Error::Unreadable { .. }), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_file_is_taken_byte_for_byte() {
+        let pdf = [b"%PDF-1.7\n".as_slice(), &[0xff, 0x00, 0xfe]].concat();
+        let (base, _) = served(vec![(200, "", pdf.clone())]).await;
+        let net = local(base, Arc::default());
+        let got = net
+            .bytes(Service::PmcCloud, "/PMC1.1/PMC1.1.pdf", &[])
+            .await
+            .unwrap();
+        assert_eq!(got, pdf);
+        assert_eq!(net.sent()[0].bytes, pdf.len());
+        let canned = Net::canned(Box::new(|_, _, _| Ok("%PDF-1.7".to_owned())));
+        assert_eq!(
+            canned
+                .bytes(Service::PmcCloud, "/x.pdf", &[])
+                .await
+                .unwrap(),
+            b"%PDF-1.7"
+        );
     }
 
     #[test]
