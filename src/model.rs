@@ -361,6 +361,8 @@ pub enum SourceId {
     Intake,
     /// The paper itself: what its own file says, as fetched or handed in.
     File,
+    /// The open index of citation links. It says which work cites which, and little else.
+    OpenCitations,
 }
 
 impl SourceId {
@@ -375,6 +377,7 @@ impl SourceId {
             Self::OpenLibrary => "Open Library",
             Self::Intake => "Handed in",
             Self::File => "The paper itself",
+            Self::OpenCitations => "OpenCitations",
         }
     }
 
@@ -389,6 +392,7 @@ impl SourceId {
             Self::OpenLibrary => "open-library",
             Self::Intake => "intake",
             Self::File => "file",
+            Self::OpenCitations => "opencitations",
         }
     }
 }

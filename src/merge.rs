@@ -11,24 +11,26 @@ use std::collections::{BTreeSet, HashMap};
 
 /// Which service to believe for the facts a reference is built from: publishers' own records
 /// first, then the curated indexes, then the aggregators.
-const FOR_FACTS: [SourceId; 7] = [
+const FOR_FACTS: [SourceId; 8] = [
     SourceId::Crossref,
     SourceId::PubMed,
     SourceId::EuropePmc,
     SourceId::OpenAlex,
     SourceId::OpenLibrary,
+    SourceId::OpenCitations,
     SourceId::Intake,
     SourceId::File,
 ];
 
 /// Which service to believe for the abstract: the indexes hold it as published, an aggregator
 /// may have put it back together.
-const FOR_ABSTRACT: [SourceId; 7] = [
+const FOR_ABSTRACT: [SourceId; 8] = [
     SourceId::PubMed,
     SourceId::EuropePmc,
     SourceId::Crossref,
     SourceId::OpenAlex,
     SourceId::OpenLibrary,
+    SourceId::OpenCitations,
     SourceId::Intake,
     SourceId::File,
 ];
