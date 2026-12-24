@@ -11,7 +11,9 @@ cargo install --locked --git https://github.com/Shorewood-Analytics/scilit scili
 lit carol s dweck growth mindset
 ```
 
-No key, account or set-up is needed. Type what you are looking for, without quotes or options:
+No key, account or set-up is needed. The install line needs Rust 1.100 or newer (`rustup update`
+brings it) and builds for a few minutes. Type what you are looking for, without quotes or
+options:
 
 | Typed | Read as |
 | --- | --- |
@@ -57,9 +59,13 @@ just check    # format, lints and tests, as the checks on GitHub run them
 just lit carol s dweck growth mindset
 ```
 
-`src/engine.rs` is the pipeline; start reading there. Tests use made-up records and a small
-server on the same computer, so they need no network. Test files such as PDFs are made by the
-tests when they run and are never committed.
+The first `just lit` builds the program. That takes a few minutes and prints nothing meanwhile.
+`rust-toolchain.toml` names the Rust version that the checks use; `rustup` fetches it by itself.
+
+`docs/architecture.md` walks through one request step by step and says why founding papers come
+first. `src/engine.rs` is the pipeline; start reading there. Tests use made-up records and a
+small server on the same computer, so they need no network. Test files such as PDFs are made by
+the tests when they run and are never committed.
 
 The first version of the tool is in `litgraph/`. It stands outside the package at the root and
 is not built by the checks. The library at the root takes over its tested parts step by step;
