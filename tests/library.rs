@@ -404,6 +404,318 @@ fn settings_are_read_written_and_never_shown() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+// ---- profiles ------------------------------------------------------------------------------------------
+
+/// A profile as somebody types it: name, value, name, value.
+fn profile(typed: &[&str]) -> Profile {
+    let mut p = Profile::default();
+    typed.chunks(2).for_each(|c| p.set(c[0], c[1]).unwrap());
+    p
+}
+
+/// The value of one parameter for people, and whose it is.
+fn value(j: &Joined, name: &str) -> (String, Whose) {
+    let p = j.parameters().into_iter().find(|p| p.name == name).unwrap();
+    (p.value, p.whose)
+}
+
+fn changes(typed: &[&str]) -> Vec<(String, String)> {
+    typed.chunks(2).map(|c| (c[0].to_owned(), c[1].to_owned())).collect()
+}
+
+#[test]
+fn a_parameter_is_read_the_way_people_type_it() {
+    for (name, typed, value) in [
+        ("services", "Europe PMC, pubmed", "Europe PMC, PubMed"),
+        ("Service", "europepmc;OpenAlex", "Europe PMC, OpenAlex"),
+        ("services", "library", "library"),
+        ("links", "icite, crossref", "NIH iCite, Crossref"),
+        ("order", "most cited", "cited"),
+        ("most", "1,000 papers", "1,000"),
+        ("most", "2 000", "2,000"),
+        ("always", " 2015:2026[dp]  AND english[la] ", "2015:2026[dp] AND english[la]"),
+        ("always", "none", "none"),
+        ("direction", "Backwards", "back"),
+        ("round", "2 rounds", "2"),
+        ("follow", "50", "50"),
+        ("keep", "200", "200"),
+        ("show", "all", "0"),
+        ("abstract", "Yes", "yes"),
+        ("abstracts", "off", "no"),
+        ("format", "endnote", "ris"),
+        ("format", "CSL-JSON", "csl"),
+    ] {
+        let p = profile(&[name, typed]);
+        let j = join([(Whose::Person, p.clone())]);
+        let set = j.parameters().into_iter().find(|p| p.whose == Whose::Person).unwrap_or_else(|| panic!("{name} {typed}"));
+        assert_eq!(set.value, value, "{name} {typed}");
+        assert!(set.name.starts_with(&name.to_lowercase()), "{name} is not {}", set.name);
+        assert_eq!(profile(&[set.name, &set.value]), p, "what is shown can be typed again");
+        assert_eq!(serde_json::from_value::<Profile>(serde_json::to_value(&p).unwrap()).unwrap(), p);
+        let mut p = p;
+        p.set(name, " ").unwrap();
+        assert_eq!(p, Profile::default(), "an empty text takes it away");
+    }
+    // A form made from the list of all parameters offers nothing that is refused.
+    for p in join([]).parameters() {
+        let offers = match p.allowed {
+            Allowed::Services(all) => all.iter().map(|s| s.name().to_owned()).chain(["library".to_owned()]).collect(),
+            Allowed::One(all) => all.iter().map(|s| s.to_string()).collect(),
+            Allowed::Number(from, to) => vec![from.to_string(), litgraph::text::number(to as i64)],
+            Allowed::Search => vec!["none".to_owned()],
+        };
+        assert!(!p.about.is_empty(), "{} is not explained", p.name);
+        for v in offers.into_iter().chain([p.value]) {
+            assert_eq!(value(&join([(Whose::Typed, profile(&[p.name, &v]))]), p.name), (v, Whose::Typed), "{}", p.name);
+        }
+    }
+    for (name, typed, says) in [
+        ("services", "pubmed, google", "\"services\": I do not know the service \"google\". Choose from: PubMed, Europe PMC,"),
+        ("services", "icite", "\"services\": NIH iCite cannot do this."),
+        ("services", "biorxiv", "Use: europepmc"),
+        ("order", "random", "\"order\" is best, newest, oldest or cited, not \"random\"."),
+        ("most", "0", "\"most\" is a number from 1 to 100,000, not \"0\"."),
+        ("most", "1,5", "number"),
+        ("most", "-5", "number"),
+        ("most", "many", "number"),
+        ("rounds", "6", "\"rounds\" is a number from 1 to 5, not \"6\"."),
+        ("always", "[ti]", "\"always\" is a search"),
+        ("direction", "sideways", "\"direction\" is both, back or forward"),
+        ("abstracts", "maybe", "\"abstracts\" is yes or no, not \"maybe\"."),
+        ("format", "docx", "\"format\" is ris, bibtex, csl, csv, json, apa, vancouver or ids"),
+        ("servcies", "pubmed", "There is no parameter called \"servcies\". Did you mean \"services\"? There are: services, order,"),
+        ("email", "anna@example.org", "\"email\" is a setting of this computer and never part of a profile."),
+        ("NCBI key", "k3y", "never part of a profile. Run: lit setup --set ncbi_key=…"),
+        ("database", "x", "never part of a profile"),
+        ("offline", "no", "never part of a profile"),
+    ] {
+        let mut p = Profile::default();
+        let e = p.set(name, typed).unwrap_err().to_string();
+        assert!(e.contains(says) && p == Profile::default(), "{name} {typed}: {e}");
+        assert!(!e.contains("k3y") && !e.contains("anna@example.org"), "{e}");
+    }
+    assert!(serde_json::from_str::<Profile>(r#"{"rounds": 2, "colour": "red"}"#).is_err(), "nothing is read over in silence");
+}
+
+#[test]
+fn what_is_typed_counts_before_the_project_the_person_and_the_program() {
+    let all = [
+        ["services", "crossref", "openalex, europepmc", "library"],
+        ["order", "cited", "oldest", "newest"],
+        ["most", "7", "8", "9"],
+        ["always", "none", "english[la]", "2015:2026[dp]"],
+        ["links", "openalex", "crossref, europepmc", "library"],
+        ["direction", "back", "forward", "back"],
+        ["rounds", "4", "3", "2"],
+        ["follow", "7", "8", "9"],
+        ["keep", "7", "8", "9"],
+        ["show", "0", "8", "9"],
+        ["abstracts", "no", "yes", "yes"],
+        ["format", "apa", "bibtex", "csv"],
+    ];
+    let own = join([]).parameters();
+    assert_eq!(own.iter().map(|p| p.name).collect::<Vec<_>>(), all.map(|a| a[0]), "every parameter is tried here");
+    let heart = Whose::Project("Heart review".into());
+    for [name, typed, project, person] in all {
+        let said = |v: &str| profile(&[name, v]);
+        let none = Profile::default;
+        let shown = |v: &str| value(&join([(Whose::Typed, said(v))]), name).0;
+        for (a, b, c, wanted) in [
+            (said(typed), said(project), said(person), (shown(typed), Whose::Typed)),
+            (said(typed), none(), said(person), (shown(typed), Whose::Typed)),
+            (none(), said(project), said(person), (shown(project), heart.clone())),
+            (none(), said(project), none(), (shown(project), heart.clone())),
+            (none(), none(), said(person), (shown(person), Whose::Person)),
+            (none(), none(), none(), (own.iter().find(|p| p.name == name).unwrap().value.clone(), Whose::Program)),
+        ] {
+            assert_eq!(value(&join([(Whose::Typed, a), (heart.clone(), b), (Whose::Person, c)]), name), wanted);
+        }
+    }
+
+    // The program's own values are those of a search and a chain that nobody said anything about.
+    let own = join([]).values;
+    assert_eq!((own.search(), own.chain()), (Search::default(), Chain::default()));
+    let column = |n: usize| profile(&all.iter().flat_map(|a| [a[0], a[n]]).collect::<Vec<_>>());
+    let search = Search {
+        always: "english[la]".into(),
+        sources: vec![Source::OpenAlex, Source::EuropePmc],
+        order: Order::Oldest,
+        limit: 8,
+        ..Default::default()
+    };
+    let chain = Chain {
+        always: "english[la]".into(),
+        want: Want { references: false, citing: true },
+        sources: vec![Source::Crossref, Source::EuropePmc],
+        rounds: 3,
+        follow: 8,
+        limit: 8,
+        ..Default::default()
+    };
+    let j = join([(heart.clone(), column(2)), (Whose::Person, column(3))]);
+    assert_eq!((j.values.search(), j.values.chain()), (search, chain));
+
+    // What is said about it: the project first, and only what made a difference.
+    let j = join([
+        (Whose::Typed, profile(&["show", "50"])),
+        (heart, profile(&["rounds", "2", "always", "english[la]", "order", "best", "show", "5", "most", "100"])),
+        (Whose::Person, profile(&["services", "pubmed, europepmc", "always", "2015:2026[dp]", "keep", "200", "order", "newest"])),
+    ]);
+    assert_eq!(
+        litgraph::words::saved(&j),
+        [
+            "From the profile of \"Heart review\": always english[la]; order best; rounds 2.",
+            "From your profile: services PubMed, Europe PMC; keep 200."
+        ]
+    );
+    let j = j.only(&["services", "show"]);
+    assert_eq!(litgraph::words::saved(&j), ["From your profile: services PubMed, Europe PMC."]);
+    let data = serde_json::json!({ "parameters": {
+        "services": { "value": ["pub_med", "europe_pmc"], "from": "person" }, "show": { "value": 50, "from": "typed" }
+    }, "notes": [] });
+    assert_eq!(serde_json::to_value(&j).unwrap(), data);
+    assert!(litgraph::words::saved(&join([(Whose::Typed, profile(&["show", "50"]))])).is_empty(), "nothing is saved here");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL"]
+fn people_and_projects_keep_parameters_of_their_own() {
+    with_database(async |s| {
+        let anna = library(s).await;
+        let mut ben = anna.clone();
+        ben.db.who = "ben".into();
+        let project = async |name: &str, private| {
+            anna.db.add_project(&Project { name: name.into(), private, reviewers: 1, ..Default::default() }).await.unwrap().id
+        };
+        let (heart, secret) = (project("Heart review", false).await, project("Secret plans", true).await);
+        let of = async |l: &Library, p: &[i32]| l.profile(Profile::default(), p).await.unwrap();
+
+        // Two people on one database do not get in each other's way.
+        anna.set_profile(None, &changes(&["services", "pubmed, europe pmc", "show", "50"])).await.unwrap();
+        ben.set_profile(None, &changes(&["show", "5"])).await.unwrap();
+        assert_eq!(value(&of(&anna, &[]).await, "show"), ("50".into(), Whose::Person));
+        assert_eq!(value(&of(&ben, &[]).await, "show"), ("5".into(), Whose::Person));
+        assert_eq!(value(&of(&ben, &[]).await, "services"), ("PubMed".into(), Whose::Program));
+        // A project is the same for both, and it is written down who changed it.
+        ben.set_profile(Some(heart), &changes(&["rounds", "2 rounds", "show", "7"])).await.unwrap();
+        let whose = Whose::Project("Heart review".into());
+        for l in [&anna, &ben] {
+            let j = of(l, &[heart]).await;
+            assert_eq!((value(&j, "rounds"), value(&j, "show")), (("2".into(), whose.clone()), ("7".into(), whose.clone())));
+        }
+        let saved = anna.db.profile(Some(heart)).await.unwrap().unwrap();
+        assert_eq!((saved.project.as_deref(), saved.by.as_str(), saved.params.len()), (Some("Heart review"), "ben", 2));
+        assert!(saved.at.starts_with("20"), "{}", saved.at);
+        // The project is the one that the papers are named by.
+        for (words, wanted) in [
+            (&["Heart", "review"][..], vec![heart]),
+            (&["heart revew"], vec![heart]),
+            (&["11", "included:heart", "review", "12"], vec![heart]),
+            (&["\"Project:Heart review\"", "waiting:Secret plans"], vec![heart, secret]),
+            (&["11", "tag:Heart review", "run:1"], vec![]),
+            (&["project:Unknown"], vec![]),
+            (&[], vec![]),
+        ] {
+            let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            assert_eq!(anna.projects_in(&words).await, wanted, "{words:?}");
+        }
+        // What is typed counts before both, and of several projects none counts.
+        let typed = anna.profile(profile(&["show", "3"]), &[heart]).await.unwrap();
+        assert_eq!(value(&typed, "show"), ("3".into(), Whose::Typed));
+        let j = of(&anna, &[secret, heart]).await;
+        assert_eq!(value(&j, "show"), ("50".into(), Whose::Person));
+        assert!(j.notes.len() == 1 && j.notes[0].contains("several projects") && j.notes[0].contains("Heart review"), "{:?}", j.notes);
+        assert!(of(&anna, &[heart, heart]).await.notes.is_empty());
+
+        // One change leaves the others as they are, and a wrong one changes nothing at all.
+        anna.set_profile(None, &changes(&["show", "", "rounds", "3"])).await.unwrap();
+        let before = anna.db.profile(None).await.unwrap();
+        assert_eq!(before.as_ref().unwrap().params.keys().collect::<Vec<_>>(), ["rounds", "services"]);
+        for (wrong, says) in [
+            (&["keep", "10", "order", "random", "most", "0"][..], vec!["\"order\" is", "\"most\" is", "Nothing was saved"]),
+            (&["keep", "10", "always", "2015:2026[dp] AND (crispr"], vec!["\"always\" is not clear", "Nothing was saved"]),
+            (&["keep", "10", "always", "crispr[xyz]"], vec!["[xyz]", "Nothing was saved"]),
+        ] {
+            let e = anna.set_profile(None, &changes(wrong)).await.unwrap_err();
+            assert!(matches!(e, Error::Input(_)) && says.iter().all(|s| e.to_string().contains(s)), "{e}");
+        }
+        assert_eq!(anna.db.profile(None).await.unwrap(), before);
+
+        // A project can start with the parameters of another one or with one's own. What was there before is gone.
+        assert_eq!(anna.copy_profile(None, Some(heart)).await.unwrap(), None);
+        assert_eq!(anna.db.profile(Some(heart)).await.unwrap().unwrap().params, before.unwrap().params);
+        assert_eq!(value(&of(&ben, &[heart]).await, "show"), ("5".into(), Whose::Person));
+        anna.set_profile(Some(secret), &changes(&["always", "myostatin[ti]"])).await.unwrap();
+        let said = anna.copy_profile(Some(secret), Some(heart)).await.unwrap().unwrap();
+        assert!(said.contains("private") && said.contains("myostatin[ti]"), "{said}");
+        assert!(ben.db.remove_profile(None).await.unwrap() && !ben.db.remove_profile(None).await.unwrap());
+        assert!(ben.copy_profile(None, Some(heart)).await.is_err(), "there is nothing to copy");
+        assert_eq!(value(&of(&ben, &[heart]).await, "always").0, "myostatin[ti]", "and then nothing is taken away");
+
+        // The profile of a project goes with it, and the last parameter takes the whole profile with it.
+        anna.db.remove_project(heart).await.unwrap();
+        assert_eq!(anna.db.profile(Some(heart)).await.unwrap(), None);
+        assert!(anna.set_profile(Some(heart), &changes(&["show", "5"])).await.unwrap_err().to_string().contains("no longer there"));
+        anna.set_profile(Some(secret), &changes(&["always", ""])).await.unwrap();
+        assert_eq!(s.ask("SELECT count(*)::text FROM lit.profile").await, "1");
+        assert_eq!(sent(&anna).await, Vec::<String>::new());
+    });
+}
+
+#[test]
+#[ignore = "needs PostgreSQL"]
+fn what_a_newer_version_saved_does_no_harm() {
+    with_database(async |s| {
+        let lib = library(s).await;
+        let sql = r#"INSERT INTO lit.profile (who, params, changed_by) VALUES ('anna',
+            '{"show": 5, "colour": "red", "services": ["pub_med", "new_service"], "always": 7, "rounds": 2}', 'anna') RETURNING who"#;
+        s.ask(sql).await;
+        let j = lib.profile(Profile::default(), &[]).await.unwrap();
+        assert_eq!((value(&j, "show"), value(&j, "rounds")), (("5".into(), Whose::Person), ("2".into(), Whose::Person)));
+        assert_eq!(value(&j, "services"), ("PubMed".into(), Whose::Program));
+        assert_eq!(
+            j.notes,
+            [
+                "This version of the program cannot use all of your profile, so this was left out: always 7; colour red; services PubMed, new_service."
+            ]
+        );
+        assert_eq!(litgraph::words::saved(&j)[1..], j.notes[..], "and it is said each time");
+        // It stays there for the newer version, until somebody takes it away.
+        lib.set_profile(None, &changes(&["show", "6"])).await.unwrap();
+        assert_eq!(lib.db.profile(None).await.unwrap().unwrap().params["colour"], "red");
+        lib.set_profile(None, &changes(&["colour", "", "services", "", "always", ""])).await.unwrap();
+        assert!(lib.profile(Profile::default(), &[]).await.unwrap().notes.is_empty());
+        assert!(lib.set_profile(None, &changes(&["colour", ""])).await.is_err(), "now there is nothing of that name");
+    });
+}
+
+#[test]
+#[ignore = "needs PostgreSQL"]
+fn a_repeated_search_keeps_what_the_profile_said_then() {
+    with_database(async |s| {
+        let lib = library(s).await;
+        let p =
+            lib.db.add_project(&Project { name: "Secret plans".into(), private: true, reviewers: 1, ..Default::default() }).await.unwrap();
+        lib.set_profile(None, &changes(&["always", "mice", "services", "library"])).await.unwrap();
+        let values = lib.profile(Profile::default(), &[]).await.unwrap().values;
+        let found = lib.search(&Search { typed: "crispr".into(), ..values.search() }).await.unwrap();
+        assert_eq!(found.hits.iter().map(|h| h.id).collect::<Vec<_>>(), [11]);
+        lib.set_profile(None, &changes(&["always", "kidneys", "most", "1"])).await.unwrap();
+        let (again, new) = lib.again(found.run.id).await.unwrap();
+        assert_eq!((again.hits, new.len()), (found.hits, 0));
+        // A profile cannot open the way out: a project that is private stays so, and offline is offline.
+        lib.set_profile(Some(p.id), &changes(&["services", "all"])).await.unwrap();
+        let values = lib.profile(Profile::default(), &[p.id]).await.unwrap().values;
+        let ask = Search { typed: "crispr".into(), into: Some(p.id), ..values.search() };
+        assert_eq!(ask.sources, Net::SEARCHABLE);
+        assert!(lib.search(&ask).await.unwrap_err().to_string().contains("Secret plans"));
+        let mut here = lib.clone();
+        here.net = here.net.offline();
+        assert!(here.search(&Search { into: None, ..ask }).await.unwrap_err().to_string().contains("offline"));
+        assert_eq!(sent(&lib).await, Vec::<String>::new());
+    });
+}
+
 #[test]
 fn a_reinstated_paper_is_not_called_retracted() {
     let notice = |kind| Notice { kind, id: None, text: String::new(), source: Source::Crossref };
@@ -575,6 +887,11 @@ fn every_job_can_run_in_the_background(l: &Library, s: &Search, c: &Chain, p: &L
     fn moves<T: Send>(_: T) {}
     moves(Library::open(Config::default(), Arc::new(|_| ())));
     moves(l.search(s));
+    moves(l.reads("", ""));
+    moves(l.profile(Profile::default(), &[1]));
+    moves(l.set_profile(None, &[]));
+    moves(l.copy_profile(None, Some(1)));
+    moves(l.projects_in(&[]));
     moves(l.chain(c));
     moves(l.related(&[1], 5, "", None));
     moves(l.again(1));

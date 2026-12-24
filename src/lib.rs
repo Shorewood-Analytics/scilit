@@ -7693,14 +7693,17 @@ pub mod export {
     use super::*;
     use crate::ids::{Id, clean_issn};
     use crate::model::{Author, Date, Kind, LONGEST_ABSTRACT, Mesh, Notice, NoticeKind, Qualifier, Section, Source, Work, month_number};
+    use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
     use std::collections::HashMap;
     use std::fmt::Write as _;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
     pub enum Format {
         Ris,
         Bibtex,
+        #[serde(rename = "csl")]
         CslJson,
         Csv,
         Json,
@@ -15371,6 +15374,15 @@ CREATE TABLE lit.project (
     reviewers int2 NOT NULL DEFAULT 1,       -- how many people judge each paper independently
     made      timestamptz NOT NULL DEFAULT now()
 );
+-- The parameters that a person or a project has saved.
+CREATE TABLE lit.profile (
+    who        text UNIQUE,
+    project_id int4 UNIQUE REFERENCES lit.project ON DELETE CASCADE,
+    params     jsonb NOT NULL,
+    changed    timestamptz NOT NULL DEFAULT now(),
+    changed_by text NOT NULL,
+    CHECK ((who IS NULL) <> (project_id IS NULL))
+);
 -- Every search, chain and import, exactly as it was done.
 CREATE TABLE lit.run (
     id         int4 GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -17419,6 +17431,17 @@ CREATE VIEW lit.paper AS
         pub reasons: Vec<(String, i64)>,
     }
 
+    /// The parameters that a person or a project has saved, as they stand in the database.
+    #[derive(Clone, Debug, PartialEq, Serialize)]
+    pub struct Saved {
+        /// Name of the project. Without one they are a person's own.
+        pub project: Option<String>,
+        /// By name. A newer version of the program can have saved some that this one does not know.
+        pub params: serde_json::Map<String, serde_json::Value>,
+        pub at: String,
+        pub by: String,
+    }
+
     const PROJECT: &str =
         "SELECT id, name, about, private, reviewers, (SELECT count(*) FROM lit.item i WHERE i.project_id = p.id) FROM lit.project p";
 
@@ -17482,6 +17505,43 @@ CREATE VIEW lit.paper AS
         /// Removes a project with its list and judgements. The papers stay in the library.
         pub async fn remove_project(&self, id: i32) -> Result<()> {
             self.run_sql("DELETE FROM lit.project WHERE id = $1", &[&id]).await.map(|_| ())
+        }
+        /// What is saved for a project, or for this person.
+        pub async fn profile(&self, project: Option<i32>) -> Result<Option<Saved>> {
+            let sql = format!(
+                "SELECT p.name, s.params::text, {}, s.changed_by FROM lit.profile s LEFT JOIN lit.project p ON p.id = s.project_id
+                 WHERE CASE WHEN $1::int4 IS NULL THEN s.who = $2 ELSE s.project_id = $1 END",
+                TIME.replace("(at", "(s.changed")
+            );
+            let rows = self.rows(&sql, &[&project, &self.who]).await?;
+            let saved = |r: &Row| {
+                let params = serde_json::from_str(r.get(1)).map_err(|e| Error::Database(format!("A profile cannot be read: {e}")))?;
+                Ok(Saved { project: r.get(0), params, at: r.get(2), by: r.get(3) })
+            };
+            rows.first().map(saved).transpose()
+        }
+        /// Changes what is saved for a project, or for this person. A parameter that is null is taken away, and one that is
+        /// not named stays as it is.
+        pub async fn set_profile(&self, project: Option<i32>, change: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+            let owner = if project.is_some() { "project_id" } else { "who" };
+            let sql = format!(
+                "INSERT INTO lit.profile (who, project_id, params, changed_by)
+                 SELECT CASE WHEN $1::int4 IS NULL THEN $2 END, $1, jsonb_strip_nulls($3::text::jsonb), $2
+                 WHERE $1 IS NULL OR EXISTS (SELECT FROM lit.project WHERE id = $1)
+                 ON CONFLICT ({owner}) DO UPDATE
+                 SET params = jsonb_strip_nulls(lit.profile.params || $3::text::jsonb), changed = now(), changed_by = $2"
+            );
+            let change = serde_json::Value::Object(change.clone()).to_string();
+            if self.run_sql(&sql, &[&project, &self.who, &change]).await? == 0 {
+                return Err(Error::NotFound("This project is no longer there.".into()));
+            }
+            // Where the last parameter was taken away, nothing is saved any more.
+            self.run_sql("DELETE FROM lit.profile WHERE params = '{}'", &[]).await.map(|_| ())
+        }
+        /// Takes away all that is saved for a project, or for this person. Says whether there was anything.
+        pub async fn remove_profile(&self, project: Option<i32>) -> Result<bool> {
+            let sql = "DELETE FROM lit.profile WHERE CASE WHEN $1::int4 IS NULL THEN who = $2 ELSE project_id = $1 END";
+            Ok(self.run_sql(sql, &[&project, &self.who]).await? > 0)
         }
         /// Returns how many of the papers are new to the project.
         pub async fn add_items(&self, project: i32, ids: &[i32]) -> Result<u64> {
@@ -24098,17 +24158,18 @@ pub mod library {
     use super::*;
     use crate::chain::{self, Followed, Linked, Topic};
     use crate::db::{Asked, Brief, Db, Hit, Loaded, NewDocument, Retraction, Run, RunKind, Stored, Verdict, join_hits, renumbered};
+    use crate::export::Format;
     use crate::ids::{FIRST_LOCAL_ID, Id, Ids};
     use crate::index::Index;
     use crate::model::{Date, NoticeKind, Paper, Reference, Source, Work};
     use crate::net::{Key, Links, Looked, Net, Other, PubMedFile, Want};
     use crate::query::{self, Doc, Looser, Order, Query};
     use crate::refs::{self, Certainty, Choice, Sameness};
-    use crate::words::{Reasons, papers, papers_are};
+    use crate::words::{self, Reasons, papers, papers_are};
     use crate::xml::Keep;
     use futures::StreamExt;
     use serde::{Deserialize, Serialize};
-    use serde_json::json;
+    use serde_json::{Map, Value, json};
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     use std::fmt;
     use std::path::{Path, PathBuf};
@@ -24162,6 +24223,14 @@ pub mod library {
             windows.or_else(|| set("HOME").map(|h| h.join(usual)))
         })?;
         Some(base.join("litgraph"))
+    }
+
+    fn yes_or_no(s: &str) -> Option<bool> {
+        match s.to_lowercase().as_str() {
+            "yes" | "y" | "true" | "on" | "1" => Some(true),
+            "no" | "n" | "false" | "off" | "0" => Some(false),
+            _ => None,
+        }
     }
 
     /// The name of the person on this computer.
@@ -24238,11 +24307,8 @@ pub mod library {
                 "name" => self.who = text::squeeze(value),
                 "folder" => self.folder = some().map(PathBuf::from),
                 "offline" => {
-                    self.net.offline = match value.to_lowercase().as_str() {
-                        "yes" | "true" | "on" | "1" => true,
-                        "no" | "false" | "off" | "0" | "" => false,
-                        _ => return Err(Error::input(format!("\"offline\" is yes or no, not \"{value}\"."))),
-                    }
+                    let wrong = || Error::input(format!("\"offline\" is yes or no, not \"{value}\"."));
+                    self.net.offline = !value.is_empty() && yes_or_no(value).ok_or_else(wrong)?;
                 }
                 "email" => self.net.contact = some(),
                 "budget" => {
@@ -24644,7 +24710,7 @@ pub mod library {
         /// private.
         pub async fn pick(&self, words: &[String], project: Option<i32>) -> Result<Vec<i32>> {
             let mut words = rejoin(words);
-            if !words.iter().any(|w| w.split(',').any(|w| is_pointer(&w.to_lowercase()))) && !words.is_empty() {
+            if is_name(&words) {
                 words = vec![self.named(&words.join(" ")).await?];
             }
             let mut out: Vec<i32> = Vec::new();
@@ -24764,6 +24830,21 @@ pub mod library {
         /// Says what is meant by the words of [`Library::pick`], for messages.
         pub const GROUPS: [&str; 12] = GROUPS;
 
+        /// The projects that the words of [`Library::pick`] name, for [`Library::profile`].
+        pub async fn projects_in(&self, words: &[String]) -> Vec<i32> {
+            let words = rejoin(words);
+            let of_project = |w: &String| {
+                let (kind, name) = w.trim_matches(['"', '“', '”']).split_once(':')?;
+                GROUPS[..6].iter().any(|g| g.eq_ignore_ascii_case(kind.trim())).then(|| name.trim().to_owned())
+            };
+            let names = if is_name(&words) { vec![words.join(" ")] } else { words.iter().filter_map(of_project).collect() };
+            let mut out = Vec::new();
+            for n in names {
+                out.extend(self.db.project(&n).await.map(|p| p.id));
+            }
+            out
+        }
+
         /// Numbers of these papers in the library. Those it does not have, or has without a record, are fetched, unless
         /// they are for a private project. The second list says what could not be found and why.
         pub async fn obtain(&self, ids: &[Id], project: Option<i32>) -> Result<(Vec<Option<i32>>, Vec<(Id, String)>)> {
@@ -24812,7 +24893,7 @@ pub mod library {
         }
     }
 
-    /// Words before a colon that stand for several papers.
+    /// Words before a colon that stand for several papers. After the first six comes the name of a project.
     const GROUPS: [&str; 12] =
         ["project", "included", "excluded", "maybe", "waiting", "conflict", "tag", "run", "search", "new", "refs", "citing"];
 
@@ -24835,6 +24916,11 @@ pub mod library {
         is_group(s) || s.trim_start_matches('#').split('-').all(number) || matches!(s, "last" | "all") || Id::parse(s).is_some()
     }
 
+    /// Whether these words are the bare name of a project or a tag: none of them points to papers.
+    fn is_name(words: &[String]) -> bool {
+        !words.is_empty() && !words.iter().any(|w| w.split(',').any(|w| is_pointer(&w.to_lowercase())))
+    }
+
     /// Puts names of several words back together: `project:Heart editing` comes as two words when the quotes are left out.
     pub(crate) fn rejoin(words: &[String]) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
@@ -24853,7 +24939,7 @@ pub mod library {
     // ---- searching -----------------------------------------------------------------------------------
 
     /// What to look for, and where.
-    #[derive(Clone, Debug, Deserialize, Serialize)]
+    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
     #[serde(default)]
     pub struct Search {
         /// As the person typed it, in PubMed's way of writing searches or in plain words.
@@ -25148,7 +25234,7 @@ pub mod library {
     // ---- citation chaining ---------------------------------------------------------------------------
 
     /// What to chain, and how far.
-    #[derive(Clone, Debug, Deserialize, Serialize)]
+    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
     #[serde(default)]
     pub struct Chain {
         /// What the person typed, for the record of what was done.
@@ -26778,9 +26864,9 @@ pub mod library {
                     let k = s.to_lowercase();
                     return Err(Error::input(
                         if ["biorxiv", "medrxiv", "preprints", "preprint", "research square"].contains(&k.as_str()) {
-                            "Preprints from bioRxiv, medRxiv and other servers are in Europe PMC. Use: --in europepmc".to_owned()
+                            "Preprints from bioRxiv, medRxiv and other servers are in Europe PMC. Use: europepmc".to_owned()
                         } else if k.contains("scholar") {
-                            "Google Scholar does not let programs search it. OpenAlex and Semantic Scholar cover much the same ground: --in openalex,semanticscholar".to_owned()
+                            "Google Scholar does not let programs search it. OpenAlex and Semantic Scholar cover much the same ground. Use: openalex, semanticscholar".to_owned()
                         } else {
                             format!(
                                 "I do not know the service \"{s}\". Choose from: {}, all, or library for your own library alone.",
@@ -26794,6 +26880,401 @@ pub mod library {
         let mut seen = HashSet::new();
         out.retain(|s| seen.insert(*s));
         Ok(out)
+    }
+
+    // ---- profiles ------------------------------------------------------------------------------------
+
+    /// Which way a chain goes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Direction {
+        Both,
+        /// To what the papers cite.
+        Back,
+        /// To what cites the papers.
+        Forward,
+    }
+
+    impl Direction {
+        pub fn parse(s: &str) -> Option<Direction> {
+            Some(match text::fold(s.trim()).as_str() {
+                "both" | "both ways" | "all" => Direction::Both,
+                "back" | "backward" | "backwards" | "references" => Direction::Back,
+                "forward" | "forwards" | "citing" | "citations" => Direction::Forward,
+                _ => return None,
+            })
+        }
+        pub fn want(self) -> Want {
+            Want { references: self != Direction::Forward, citing: self != Direction::Back }
+        }
+    }
+
+    /// The parameters that a person or a project has saved. What somebody types for one command is a profile too, so that
+    /// one rule covers them all: see [`join`]. `None` means that nothing is said about it here.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct Profile {
+        pub services: Option<Vec<Source>>,
+        pub order: Option<Order>,
+        pub most: Option<usize>,
+        /// Empty: nothing is added to a search, not even what another profile always asks for.
+        pub always: Option<String>,
+        pub links: Option<Vec<Source>>,
+        pub direction: Option<Direction>,
+        pub rounds: Option<u8>,
+        pub follow: Option<usize>,
+        pub keep: Option<usize>,
+        /// 0 shows all.
+        pub show: Option<usize>,
+        pub abstracts: Option<bool>,
+        pub format: Option<Format>,
+    }
+
+    /// What a parameter can be.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Allowed {
+        /// Some of these services, or "library" for none of them.
+        Services(&'static [Source]),
+        One(&'static [&'static str]),
+        /// A whole number, from the first to the second.
+        Number(usize, usize),
+        /// A search, or "none".
+        Search,
+    }
+
+    impl fmt::Display for Allowed {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Allowed::Services(all) => {
+                    let names: Vec<&str> = all.iter().map(|s| s.name()).collect();
+                    write!(f, "one or more of {}, or all, or library for your own library alone", names.join(", "))
+                }
+                Allowed::One([first @ .., last]) => write!(f, "{} or {last}", first.join(", ")),
+                Allowed::One([]) => Ok(()),
+                Allowed::Number(from, to) => write!(f, "a number from {from} to {}", text::number(*to as i64)),
+                Allowed::Search => f.write_str("a search, such as 2015:2026[dp] AND english[la], or none"),
+            }
+        }
+    }
+
+    /// Every parameter: its name, what it can be, and what it is for.
+    const PARAMETERS: [(&str, Allowed, &str); 12] = [
+        ("services", Allowed::Services(&Net::SEARCHABLE), "services that a search asks"),
+        ("order", Allowed::One(&["best", "newest", "oldest", "cited"]), "what comes first in the result of a search"),
+        ("most", Allowed::Number(1, 100_000), "how many papers a search takes from each service"),
+        ("always", Allowed::Search, "a search that is joined to every search and chain with AND"),
+        ("links", Allowed::Services(&Net::LINKING), "services that a chain asks for citation links"),
+        (
+            "direction",
+            Allowed::One(&["both", "back", "forward"]),
+            "where a chain goes: back to what papers cite, forward to what cites them, or both",
+        ),
+        ("rounds", Allowed::Number(1, 5), "rounds of a chain; each further round starts from the best papers of the one before"),
+        ("follow", Allowed::Number(1, 10_000), "how many of the best papers each further round follows"),
+        ("keep", Allowed::Number(1, 10_000), "length of the list that a chain or a search for related papers keeps"),
+        ("show", Allowed::Number(0, 100_000), "how many papers are shown at once; 0 shows all"),
+        ("abstracts", Allowed::One(&["yes", "no"]), "whether lists show abstracts"),
+        ("format", Allowed::One(Format::NAMES), "format of exported references"),
+    ];
+
+    /// The parameter that somebody names.
+    fn parameter(typed: &str) -> Result<(&'static str, Allowed, &'static str)> {
+        let key = text::fold(typed.trim());
+        let one = |s: &str| s.trim_end_matches('s').to_owned();
+        if let Some(p) = PARAMETERS.into_iter().find(|p| one(p.0) == one(&key)) {
+            return Ok(p);
+        }
+        let setting = key.replace([' ', '-'], "_");
+        if settings().any(|s| s.0 == setting) {
+            return Err(Error::input(format!(
+                "\"{typed}\" is a setting of this computer and never part of a profile. Run: lit setup --set {setting}=…"
+            )));
+        }
+        let names = PARAMETERS.map(|p| p.0);
+        let near = text::nearest(&key, names).map_or(String::new(), |n| format!(" Did you mean \"{n}\"?"));
+        Err(Error::input(format!("There is no parameter called \"{typed}\".{near} There are: {}.", names.join(", "))))
+    }
+
+    /// A whole number as people type it, such as "1,000" or "2 rounds".
+    fn amount(typed: &str) -> Option<usize> {
+        let digits = typed.trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace());
+        let parts: Vec<&str> = digits.split([',', ' ']).collect();
+        if parts[1..].iter().any(|p| p.len() != 3) { None } else { parts.concat().parse().ok() }
+    }
+
+    /// A value the way people type it.
+    fn shown(v: &Value) -> String {
+        match v {
+            Value::Null => String::new(),
+            Value::Bool(b) => if *b { "yes" } else { "no" }.to_owned(),
+            Value::Number(n) => n.as_i64().map_or_else(|| n.to_string(), text::number),
+            Value::String(s) if s.is_empty() => "none".to_owned(),
+            Value::String(s) => s.clone(),
+            Value::Array(all) if all.is_empty() => "library".to_owned(),
+            Value::Array(all) => {
+                let name = |v: &Value| v.as_str().and_then(Source::parse).map_or_else(|| shown(v), |s| s.name().to_owned());
+                all.iter().map(name).collect::<Vec<_>>().join(", ")
+            }
+            Value::Object(_) => v.to_string(),
+        }
+    }
+
+    impl Profile {
+        /// The program's own values, which count when nobody says anything else.
+        pub fn program() -> Profile {
+            let (s, c) = (Search::default(), Chain::default());
+            Profile {
+                services: Some(s.sources),
+                order: Some(s.order),
+                most: Some(s.limit),
+                always: Some(s.always),
+                links: Some(c.sources),
+                direction: [Direction::Both, Direction::Back, Direction::Forward].into_iter().find(|d| d.want() == c.want),
+                rounds: Some(c.rounds),
+                follow: Some(c.follow),
+                keep: Some(c.limit),
+                show: Some(20),
+                abstracts: Some(false),
+                format: Some(Format::Ris),
+            }
+        }
+
+        /// Reads one parameter the way people type it: `services` as "Europe PMC, pubmed", `rounds` as "2 rounds",
+        /// `abstracts` as "yes". An empty text takes the parameter away.
+        pub fn set(&mut self, name: &str, typed: &str) -> Result<()> {
+            let (name, allowed, _) = parameter(name)?;
+            let typed = text::squeeze(&typed.replace('\0', " "));
+            let wrong = || Error::input(format!("\"{name}\" is {allowed}, not \"{typed}\"."));
+            let nothing = ["none", "nothing"].iter().any(|n| typed.eq_ignore_ascii_case(n));
+            let value = match allowed {
+                _ if typed.is_empty() => Value::Null,
+                Allowed::Services(all) => {
+                    let named = services(&typed, all).map_err(|e| Error::input(format!("\"{name}\": {e}")));
+                    json!(named?)
+                }
+                Allowed::One(_) => match name {
+                    "order" => json!(Order::parse(&typed).ok_or_else(wrong)?),
+                    "direction" => json!(Direction::parse(&typed).ok_or_else(wrong)?),
+                    "format" => json!(Format::parse(&typed).ok_or_else(wrong)?),
+                    _ => json!(yes_or_no(&typed).ok_or_else(wrong)?),
+                },
+                Allowed::Number(0, _) if typed.eq_ignore_ascii_case("all") => json!(0),
+                Allowed::Number(from, to) => json!(amount(&typed).filter(|n| (from..=to).contains(n)).ok_or_else(wrong)?),
+                Allowed::Search if nothing => json!(""),
+                Allowed::Search if Query::parse(&typed).is_empty() => return Err(wrong()),
+                Allowed::Search => json!(typed),
+            };
+            let mut all = self.map();
+            all.insert(name.to_owned(), value);
+            *self = serde_json::from_value(Value::Object(all)).map_err(|e| Error::input(format!("\"{name}\": {e}")))?;
+            Ok(())
+        }
+
+        /// What is said here, by the name of the parameter.
+        fn map(&self) -> Map<String, Value> {
+            let Ok(Value::Object(mut all)) = serde_json::to_value(self) else { return Map::new() };
+            all.retain(|_, v| !v.is_null());
+            all
+        }
+
+        /// What was saved, as far as this version of the program knows it, and the rest in words.
+        fn known(saved: &Map<String, Value>) -> (Profile, Vec<String>) {
+            let one = |k: &str, v: &Value| serde_json::from_value::<Profile>(json!({ k: v })).is_ok();
+            let (known, strange): (Map<_, _>, Map<_, _>) = saved.clone().into_iter().partition(|(k, v)| one(k, v));
+            let strange = strange.iter().map(|(k, v)| format!("{k} {}", shown(v))).collect();
+            (serde_json::from_value(Value::Object(known)).unwrap_or_default(), strange)
+        }
+
+        /// A search with these parameters. Its words and projects are left to whoever asks.
+        pub fn search(&self) -> Search {
+            let (p, own) = (self.clone(), Search::default());
+            Search {
+                always: p.always.unwrap_or(own.always),
+                sources: p.services.unwrap_or(own.sources),
+                order: p.order.unwrap_or(own.order),
+                limit: p.most.unwrap_or(own.limit),
+                ..own
+            }
+        }
+
+        /// A chain with these parameters. Its papers, filter and project are left to whoever asks.
+        pub fn chain(&self) -> Chain {
+            let (p, own) = (self.clone(), Chain::default());
+            Chain {
+                always: p.always.unwrap_or(own.always),
+                want: p.direction.map_or(own.want, Direction::want),
+                sources: p.links.unwrap_or(own.sources),
+                rounds: p.rounds.unwrap_or(own.rounds),
+                follow: p.follow.unwrap_or(own.follow),
+                limit: p.keep.unwrap_or(own.limit),
+                ..own
+            }
+        }
+    }
+
+    /// Whose value a parameter has.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Whose {
+        /// Typed for this one command.
+        Typed,
+        /// Saved for the project of this name.
+        Project(String),
+        /// Saved by the person.
+        Person,
+        /// The program's own.
+        Program,
+    }
+
+    /// The parameters in force for one command, each with whose value it is.
+    #[derive(Clone, Debug, PartialEq, Serialize)]
+    #[serde(into = "Value")]
+    pub struct Joined {
+        /// Here every parameter has a value.
+        pub values: Profile,
+        /// By the name of the parameter.
+        pub whose: BTreeMap<String, Whose>,
+        /// The parameters that would have another value without the first one that says something about them.
+        pub changed: BTreeSet<String>,
+        /// What is saved and could not be used.
+        pub notes: Vec<String>,
+    }
+
+    /// One parameter for people to see and change.
+    #[derive(Clone, Debug, PartialEq, Serialize)]
+    pub struct Parameter {
+        pub name: &'static str,
+        pub about: &'static str,
+        pub allowed: Allowed,
+        /// The value in force, as [`Profile::set`] reads it.
+        pub value: String,
+        pub whose: Whose,
+    }
+
+    /// Joins profiles in their order: for each parameter the first one counts that says something about it, and in the end
+    /// the program's own value. All front ends go by this order: typed, project, person.
+    pub fn join(profiles: impl IntoIterator<Item = (Whose, Profile)>) -> Joined {
+        let (mut values, mut whose, mut changed) = (Map::new(), BTreeMap::new(), BTreeSet::new());
+        for (owner, p) in profiles.into_iter().chain([(Whose::Program, Profile::program())]) {
+            for (name, value) in p.map() {
+                match values.get(&name) {
+                    None => {
+                        whose.insert(name.clone(), owner.clone());
+                        values.insert(name, value);
+                    }
+                    Some(v) if *v != value => drop(changed.insert(name)),
+                    Some(_) => {}
+                }
+            }
+        }
+        Joined { values: serde_json::from_value(Value::Object(values)).unwrap_or_default(), whose, changed, notes: Vec::new() }
+    }
+
+    impl Joined {
+        /// Reports from now on only the parameters that a command makes use of.
+        pub fn only(mut self, names: &[&str]) -> Joined {
+            self.whose.retain(|n, _| names.contains(&n.as_str()));
+            self
+        }
+
+        /// The parameters that are reported, for a list or a form.
+        pub fn parameters(&self) -> Vec<Parameter> {
+            let values = self.values.map();
+            let one = |(name, allowed, about): (&'static str, Allowed, &'static str)| {
+                let whose = self.whose.get(name)?.clone();
+                Some(Parameter { name, about, allowed, value: shown(values.get(name).unwrap_or(&Value::Null)), whose })
+            };
+            PARAMETERS.into_iter().filter_map(one).collect()
+        }
+    }
+
+    impl From<Joined> for Value {
+        fn from(j: Joined) -> Value {
+            let mut values = j.values.map();
+            let one = |(name, from): (String, Whose)| {
+                let value = values.remove(&name);
+                (name, json!({ "value": value, "from": from }))
+            };
+            json!({ "parameters": j.whose.into_iter().map(one).collect::<Map<_, _>>(), "notes": j.notes })
+        }
+    }
+
+    impl Library {
+        /// The parameters in force for one command: what was typed for it, then what is saved for the project that it names,
+        /// then what the person has saved, and in the end the program's own. A command can name several projects; then none
+        /// of theirs count.
+        pub async fn profile(&self, typed: Profile, projects: &[i32]) -> Result<Joined> {
+            let mut saved = Vec::new();
+            for p in projects.iter().collect::<BTreeSet<_>>() {
+                saved.extend(self.db.profile(Some(*p)).await?);
+            }
+            let mut notes = Vec::new();
+            if projects.iter().any(|p| *p != projects[0]) && !saved.is_empty() {
+                let names: Vec<String> = saved.drain(..).filter_map(|s| s.project).map(|n| format!("\"{n}\"")).collect();
+                notes.push(format!("You named several projects, so what is saved for {} does not count here.", names.join(" and ")));
+            }
+            saved.extend(self.db.profile(None).await?);
+            let mut all = vec![(Whose::Typed, typed)];
+            for s in saved {
+                let owner = s.project.map_or(Whose::Person, Whose::Project);
+                let (profile, strange) = Profile::known(&s.params);
+                if !strange.is_empty() {
+                    notes.push(format!(
+                        "This version of the program cannot use all of {}, so this was left out: {}.",
+                        words::whose(&owner),
+                        strange.join("; ")
+                    ));
+                }
+                all.push((owner, profile));
+            }
+            Ok(Joined { notes, ..join(all) })
+        }
+
+        /// Saves parameters for a project, or for the person, as they were typed: see [`Profile::set`]. An empty text takes a
+        /// parameter away. Either all of them are saved or, when one is wrong, none.
+        pub async fn set_profile(&self, project: Option<i32>, changes: &[(String, String)]) -> Result<()> {
+            let there = self.db.profile(project).await?.map(|s| s.params).unwrap_or_default();
+            let (mut change, mut wrong) = (Map::new(), Vec::new());
+            for (name, typed) in changes {
+                let mut one = Profile::default();
+                match one.set(name, typed) {
+                    Ok(()) if typed.trim().is_empty() => drop(change.insert(parameter(name)?.0.to_owned(), Value::Null)),
+                    Ok(()) => change.extend(one.map()),
+                    // What another version of the program saved can be taken away.
+                    Err(_) if typed.trim().is_empty() && there.contains_key(name) => drop(change.insert(name.clone(), Value::Null)),
+                    Err(e) => wrong.push(e.to_string()),
+                }
+                if let Some(always) = one.always {
+                    let q = self.db.widened(&always).await?;
+                    if q.was_changed() {
+                        let why: Vec<String> = q.notes.into_iter().map(|n| n.text).collect();
+                        wrong.push(format!("\"always\" is not clear: {}", why.join(" ")));
+                    }
+                }
+            }
+            if !wrong.is_empty() {
+                return Err(Error::input(format!("{}\nNothing was saved.", wrong.join("\n"))));
+            }
+            self.db.set_profile(project, &change).await
+        }
+
+        /// Gives a project the parameters of another one. `None` stands for the person, on both sides. What was saved there
+        /// before is gone. Returns what there is to know about it.
+        pub async fn copy_profile(&self, from: Option<i32>, to: Option<i32>) -> Result<Option<String>> {
+            let Some(saved) = self.db.profile(from).await? else {
+                return Err(Error::input("There is nothing to copy: no parameters are saved there."));
+            };
+            let old = self.db.profile(to).await?.map(|s| s.params).unwrap_or_default();
+            let mut change: Map<String, Value> = old.into_iter().map(|(name, _)| (name, Value::Null)).collect();
+            change.extend(saved.params.clone());
+            self.db.set_profile(to, &change).await?;
+            let private: Vec<i32> = self.db.projects().await?.into_iter().filter(|p| p.private).map(|p| p.id).collect();
+            let closed = |p: Option<i32>| p.is_some_and(|p| private.contains(&p));
+            let always = Profile::known(&saved.params).0.always.filter(|a| !a.is_empty() && closed(from) && !closed(to));
+            Ok(always
+                .map(|a| format!("They come from a private project. From now on searches that are sent hold what it always asks for: {a}")))
+        }
     }
 
     // ---- lists ---------------------------------------------------------------------------------------
@@ -27231,7 +27712,9 @@ pub mod words {
     use crate::chain::Linked;
     use crate::db::{Flow, Hit, Item, Judged, Retraction, Run, RunKind, Stats, Verdict, Vocabulary};
     use crate::ids::Id;
-    use crate::library::{Chain, Check, Checked, Coverage, Fetched, Imported, ReadText, Relative, Report, Row, Shown, Standing};
+    use crate::library::{
+        Chain, Check, Checked, Coverage, Fetched, Imported, Joined, Parameter, ReadText, Relative, Report, Row, Shown, Standing, Whose,
+    };
     use crate::model::{Kind, Source, Work};
     use crate::net::Sent;
     use crate::query::{Doc, Query};
@@ -27316,8 +27799,8 @@ pub mod words {
         ],
         ["To list what was excluded: lit list ", "What was excluded is in the list ", "What was excluded is in "],
         ["for example: lit search heart failure", "for example: heart failure", "for example: heart failure"],
-        ["Use: --in europepmc", "Tick Europe PMC.", "Name europepmc."],
-        [": --in openalex,semanticscholar", ". Tick these.", ". Name openalex and semanticscholar."],
+        ["Use: europepmc", "Tick Europe PMC.", "Name europepmc."],
+        ["Use: openalex, semanticscholar", "Tick these.", "Name openalex and semanticscholar."],
         ["use: lit import", "choose the file on the page “Files”.", "import the file."],
         ["it is with --as.", "it is in the field “Which paper is it?”.", "it is with \"paper\"."],
         [
@@ -27879,6 +28362,28 @@ pub mod words {
             out.push(Point::with(format!("Full text: {}.", counts(&f.full_text)), why));
         }
         out
+    }
+
+    /// Whose parameters these are.
+    pub fn whose(w: &Whose) -> String {
+        match w {
+            Whose::Typed => "what you typed".to_owned(),
+            Whose::Project(name) => format!("the profile of \"{name}\""),
+            Whose::Person => "your profile".to_owned(),
+            Whose::Program => "the program".to_owned(),
+        }
+    }
+
+    /// Which saved parameters made a difference to what was done, in one line for each profile, and what could not be used.
+    pub fn saved(j: &Joined) -> Vec<String> {
+        let mut all = j.parameters();
+        all.retain(|p| j.changed.contains(p.name) && matches!(p.whose, Whose::Project(_) | Whose::Person));
+        all.sort_by_key(|p| (p.whose == Whose::Person, p.name != "always"));
+        let line = |some: &[Parameter]| {
+            let values: Vec<String> = some.iter().map(|p| format!("{} {}", p.name, p.value)).collect();
+            format!("From {}: {}.", whose(&some[0].whose), values.join("; "))
+        };
+        all.chunk_by(|a, b| a.whose == b.whose).map(line).chain(j.notes.iter().cloned()).collect()
     }
 
     /// What a profile added to an earlier search or chain.
