@@ -1,17 +1,5 @@
-fn greeting() -> String {
-    String::from("Hello from scilit!")
-}
+//! The command under the name of the package. It is the same program as `lit`.
 
-fn main() {
-    println!("{}", greeting());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::greeting;
-
-    #[test]
-    fn greets() {
-        assert!(greeting().contains("scilit"));
-    }
+fn main() -> std::process::ExitCode {
+    scilit::cli::main()
 }

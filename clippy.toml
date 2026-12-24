@@ -1,0 +1,2 @@
+# Names of services and programs are not code: they need no backticks in comments.
+doc-valid-idents = ["OpenAlex", "PubMed", "PubMed Central", "Crossref", "SQLite", "PostgreSQL", "Zotero", "BibTeX", "DataCite", "bioRxiv", "medRxiv", "arXiv", "OpenCitations", "MeSH", "ORCID", "JATS", ".."]
