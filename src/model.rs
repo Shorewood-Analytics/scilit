@@ -275,6 +275,51 @@ pub enum CopyForm {
     Page,
 }
 
+/// A subject heading that an indexer gave a work, from a controlled list such as the Medical
+/// Subject Headings (MeSH) of PubMed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heading {
+    /// The heading: "Multiple Sclerosis".
+    pub term: String,
+    /// Whether the indexer marked it as a main point of the work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub major: bool,
+    /// The aspects of the heading that the work is about: "immunology", "drug therapy".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aspects: Vec<String>,
+}
+
+/// What another work is to this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Relation {
+    /// The other work is the manuscript of this article, posted before review.
+    Preprint,
+    /// The other work is the reviewed article that this manuscript became.
+    Published,
+    /// The other work corrects this one.
+    CorrectedBy,
+    /// This work corrects the other one.
+    Corrects,
+    /// The other work retracts this one.
+    RetractedBy,
+    /// This work retracts the other one.
+    Retracts,
+    /// The other work comments on this one.
+    CommentedBy,
+    /// This work comments on the other one.
+    CommentsOn,
+}
+
+/// Another work that belongs with this one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Related {
+    /// What the other work is to this one.
+    pub is: Relation,
+    /// The other work, as a key of the kind [`Ids::keys`] gives: `doi:10.1101/2020.01.01.123`.
+    pub key: String,
+}
+
 /// The services the library can ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -365,9 +410,19 @@ pub struct Work {
     /// The abstract as the source indexed it.
     #[serde(default, rename = "abstract", skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    /// Subject words given by authors or indexers.
+    /// Subject words that the authors gave.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keywords: Vec<String>,
+    /// Subject headings that an indexer gave from a controlled list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headings: Vec<Heading>,
+    /// What kind of study or text it is, in the words of the service that says so: "Randomized
+    /// Controlled Trial", "Meta-Analysis", "Case Reports", "Letter".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<String>,
+    /// Other works that belong with this one: its preprint, a correction, a retraction notice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<Related>,
     /// How many works cite this one, by the highest count any source reports.
     #[serde(default)]
     pub cited_by: Option<u32>,

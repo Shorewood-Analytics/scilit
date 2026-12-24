@@ -27,6 +27,8 @@ pub enum Service {
     EuropePmc,
     /// openlibrary.org
     OpenLibrary,
+    /// icite.od.nih.gov: citation counts and links between PubMed records.
+    ICite,
 }
 
 impl Service {
@@ -52,6 +54,7 @@ impl Service {
             Self::PubMed => "PubMed",
             Self::EuropePmc => "Europe PMC",
             Self::OpenLibrary => "Open Library",
+            Self::ICite => "iCite",
         }
     }
 
@@ -64,19 +67,23 @@ impl Service {
             Self::PubMed => "https://eutils.ncbi.nlm.nih.gov/entrez/eutils",
             Self::EuropePmc => "https://www.ebi.ac.uk/europepmc/webservices/rest",
             Self::OpenLibrary => "https://openlibrary.org",
+            Self::ICite => "https://icite.od.nih.gov/api",
         }
     }
 
     /// The shortest time between the starts of two requests, in milliseconds, without and with a
     /// key. These follow what each service publishes: OpenAlex 10 a second (30 with a key), NCBI 3
-    /// a second (10 with a key), Crossref 1 a second on its public pool.
+    /// a second (10 with a key), Crossref 1 a second on its public pool. iCite publishes no limit
+    /// and is asked as gently as NCBI's other services.
     #[must_use]
     pub fn gap_ms(self, keyed: bool) -> u64 {
         match (self, keyed) {
             (Self::OpenAlex, false) => 125,
             (Self::OpenAlex, true) => 50,
             (Self::Crossref, false) => 1050,
-            (Self::Crossref, true) | (Self::PubMed, false) | (Self::OpenLibrary, _) => 350,
+            (Self::Crossref, true)
+            | (Self::PubMed, false)
+            | (Self::OpenLibrary | Self::ICite, _) => 350,
             (Self::PubMed, true) => 110,
             (Self::EuropePmc, _) => 140,
         }
@@ -89,6 +96,7 @@ impl Service {
             Self::OpenAlex => 6,
             Self::EuropePmc => 4,
             Self::PubMed => 3,
+            Self::ICite => 2,
             Self::Crossref | Self::OpenLibrary => 1,
         }
     }
@@ -144,7 +152,7 @@ impl Settings {
             Service::OpenAlex => self.openalex_key.is_some(),
             Service::PubMed => self.ncbi_key.is_some(),
             Service::Crossref => self.contact.is_some(),
-            Service::EuropePmc | Service::OpenLibrary => false,
+            Service::EuropePmc | Service::OpenLibrary | Service::ICite => false,
         }
     }
 
@@ -162,7 +170,7 @@ impl Settings {
                 pair("email", &self.contact),
             ],
             Service::Crossref => vec![pair("mailto", &self.contact)],
-            Service::EuropePmc | Service::OpenLibrary => Vec::new(),
+            Service::EuropePmc | Service::OpenLibrary | Service::ICite => Vec::new(),
         };
         pairs.into_iter().flatten().collect()
     }
@@ -271,12 +279,13 @@ const PATIENCE_S: u64 = 20;
 /// No pause is booked for longer than this, whatever a service says.
 const LONGEST_HOLD_S: u64 = 120;
 
-const ALL: [Service; 5] = [
+const ALL: [Service; 6] = [
     Service::OpenAlex,
     Service::Crossref,
     Service::PubMed,
     Service::EuropePmc,
     Service::OpenLibrary,
+    Service::ICite,
 ];
 
 impl Net {

@@ -5,7 +5,7 @@
 //! most reliable for that part, and remembers which.
 
 use crate::ids::Ids;
-use crate::model::{Kind, Origin, Record, Route, SourceId, Work};
+use crate::model::{Heading, Kind, Origin, Record, Route, SourceId, Work};
 use crate::text;
 use std::collections::{BTreeSet, HashMap};
 
@@ -164,6 +164,51 @@ macro_rules! first {
     };
 }
 
+/// Adds up the parts of which each service may know some: subject words and headings, kinds of
+/// study, related works, and places where the text can be read.
+fn unite(work: &mut Work, facts: &[&Record]) {
+    for r in facts {
+        for k in &r.work.keywords {
+            if work.keywords.len() < 60
+                && !work
+                    .keywords
+                    .iter()
+                    .any(|mine| mine.eq_ignore_ascii_case(k))
+            {
+                work.keywords.push(k.clone());
+            }
+        }
+        for c in &r.work.copies {
+            if !work.copies.iter().any(|mine| mine.url == c.url) {
+                work.copies.push(c.clone());
+            }
+        }
+        for h in &r.work.headings {
+            let same = |mine: &&mut Heading| mine.term.eq_ignore_ascii_case(&h.term);
+            if let Some(mine) = work.headings.iter_mut().find(same) {
+                mine.major |= h.major;
+                for a in &h.aspects {
+                    if !mine.aspects.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+                        mine.aspects.push(a.clone());
+                    }
+                }
+            } else if work.headings.len() < 80 {
+                work.headings.push(h.clone());
+            }
+        }
+        for t in &r.work.types {
+            if work.types.len() < 30 && !work.types.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                work.types.push(t.clone());
+            }
+        }
+        for other in &r.work.related {
+            if work.related.len() < 40 && !work.related.contains(other) {
+                work.related.push(other.clone());
+            }
+        }
+    }
+}
+
 /// One description from several: each part from the service that is most reliable for it.
 #[must_use]
 pub fn join(records: &[Record]) -> Work {
@@ -200,8 +245,20 @@ pub fn join(records: &[Record]) -> Work {
         .is_empty());
     first!(work, mark, "year", year, facts, Option::is_some);
     first!(work, mark, "date", date, facts, Option::is_some);
-    first!(work, mark, "kind", kind, facts, |k: &Kind| *k
-        != Kind::Other);
+    // A publisher calls everything in a journal an article. An index that says it is a review,
+    // or a letter or a correction, knows more.
+    let stated = facts.iter().find(|r| r.work.kind != Kind::Other);
+    let exact = facts
+        .iter()
+        .find(|r| matches!(r.work.kind, Kind::Review | Kind::Note));
+    let kind = match (stated, exact) {
+        (Some(s), Some(e)) if s.work.kind == Kind::Article => Some(e),
+        (s, _) => s,
+    };
+    if let Some(r) = kind {
+        work.kind = r.work.kind;
+        mark("kind", r.source);
+    }
     first!(work, mark, "venue", venue, facts, Option::is_some);
     first!(work, mark, "volume", volume, facts, Option::is_some);
     first!(work, mark, "issue", issue, facts, Option::is_some);
@@ -248,23 +305,7 @@ pub fn join(records: &[Record]) -> Work {
         mark("cited_by", r.source);
     }
     work.retracted = records.iter().any(|r| r.work.retracted);
-    for r in &facts {
-        for k in &r.work.keywords {
-            if work.keywords.len() < 60
-                && !work
-                    .keywords
-                    .iter()
-                    .any(|mine| mine.eq_ignore_ascii_case(k))
-            {
-                work.keywords.push(k.clone());
-            }
-        }
-        for c in &r.work.copies {
-            if !work.copies.iter().any(|mine| mine.url == c.url) {
-                work.copies.push(c.clone());
-            }
-        }
-    }
+    unite(&mut work, &facts);
     work.copies
         .sort_by_key(|c| (!c.open, c.form != crate::model::CopyForm::Pdf));
     work.origin = origin;
