@@ -26,7 +26,7 @@ options:
 The first line of every answer says how the words were read. Then:
 
 ```sh
-lit show 2        # the second work of the latest list in full, with its abstract
+lit show 2        # the work on line 2 of the latest list in full, with its abstract
 lit find mindset  # search the works already in the library
 lit library       # how much the library holds
 lit where         # where the library is kept

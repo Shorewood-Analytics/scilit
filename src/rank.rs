@@ -5,14 +5,14 @@
 //! the founding papers, which are often older than the word for their topic.
 
 use crate::intent::Topic;
-use crate::merge::Pool;
+use crate::merge::{Entry, Pool};
 use crate::model::Work;
 use crate::text;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A work whose title or abstract fits the topic at least this well is taken to be about it.
-const ON_TOPIC: f64 = 0.7;
+pub const ON_TOPIC: f64 = 0.7;
 
 /// Why a work stands where it stands in a list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -74,7 +74,8 @@ pub fn fit(topic: &Topic, work: &Work) -> f64 {
     }
     let title = text::stems(&work.title);
     let mut body = text::stems(work.summary.as_deref().unwrap_or_default());
-    for k in &work.keywords {
+    let headings = work.headings.iter().map(|h| &h.term);
+    for k in work.keywords.iter().chain(headings) {
         // A break between subject words, so that a phrase cannot run from one into the next.
         body.push(String::new());
         body.extend(text::stems(k));
@@ -109,42 +110,52 @@ fn ratio(part: usize, whole: usize) -> f64 {
 /// The score is `ln(1 + citations) × (0.5 + closeness)`. Closeness is the larger of the fit of
 /// the work's own words and 0.85 times the share of on-topic works that cite it, where being
 /// cited by 15 in 100 of them (at least 3) counts as all. Works with no closeness are left out.
-pub fn rank(pool: &Pool, topic: &Topic, candidate: &dyn Fn(usize) -> bool) -> Ranking {
+pub fn rank(pool: &Pool, topic: &Topic, candidate: &dyn Fn(&Entry) -> bool) -> Ranking {
     let entries = pool.entries();
     let fits: Vec<f64> = entries.iter().map(|e| fit(topic, &e.work)).collect();
     let seeds: Vec<usize> = if topic.is_empty() {
         Vec::new()
     } else {
         (0..entries.len())
-            .filter(|&i| candidate(i) && fits[i] >= ON_TOPIC)
+            .filter(|&i| candidate(&entries[i]) && fits[i] >= ON_TOPIC)
             .collect()
     };
-    let mut cited: HashMap<&str, u32> = HashMap::new();
-    for &s in &seeds {
-        for key in &entries[s].cites {
-            *cited.entry(key.as_str()).or_default() += 1;
-        }
-    }
-    // Several keys can name one work: count each citing work once for it.
+    // Services name a cited work each in their own way, so one list of references can hold a
+    // work under several keys. Each citing work counts once for each work it cites.
     let mut by_seeds = vec![0_u32; entries.len()];
-    let mut outside: Vec<Near> = Vec::new();
-    for (key, n) in &cited {
-        match pool.find(key) {
-            Some(at) => by_seeds[at] = by_seeds[at].max(*n),
-            None => outside.push(Near {
-                key: (*key).to_owned(),
-                at: None,
-                by: *n,
-            }),
+    let mut unknown: HashMap<&str, u32> = HashMap::new();
+    for &s in &seeds {
+        let mut seen = HashSet::new();
+        for key in &entries[s].cites {
+            match pool.find(key) {
+                Some(at) if at == s => {}
+                Some(at) => {
+                    if seen.insert(at) {
+                        by_seeds[at] += 1;
+                    }
+                }
+                None => *unknown.entry(key.as_str()).or_default() += 1,
+            }
         }
     }
+    let outside: Vec<Near> = unknown
+        .into_iter()
+        .map(|(key, by)| Near {
+            key: key.to_owned(),
+            at: None,
+            by,
+        })
+        .collect();
     let count = u32::try_from(seeds.len()).unwrap_or(u32::MAX);
     let full = (0.15 * f64::from(count)).max(3.0);
     let mut main = Vec::new();
     let mut near = outside;
     for (at, entry) in entries.iter().enumerate() {
         let lineage = (f64::from(by_seeds[at]) / full).min(1.0);
-        if !candidate(at) {
+        if entry.is_gone() {
+            continue;
+        }
+        if !candidate(entry) {
             if by_seeds[at] > 0 {
                 near.push(Near {
                     key: entry.work.ids.keys().into_iter().next().unwrap_or_default(),
@@ -187,7 +198,7 @@ mod tests {
     use super::*;
     use crate::ids::Ids;
     use crate::intent;
-    use crate::model::{Record, SourceId};
+    use crate::model::{Record, Route, SourceId};
 
     fn topic(words: &[&str]) -> Topic {
         let d = intent::read(words);
@@ -265,8 +276,12 @@ mod tests {
                     },
                     cites: cites.iter().map(|c| format!("openalex:{c}")).collect(),
                     place: None,
+                    loose: Vec::new(),
                 },
-                None,
+                // The works whose key starts with W1 are the author's own.
+                key.starts_with("W1").then_some(Route::ByAuthor {
+                    source: SourceId::OpenAlex,
+                }),
             )
         };
         add(
@@ -323,9 +338,65 @@ mod tests {
     }
 
     #[test]
+    fn a_citing_work_counts_once_however_many_keys_name_the_cited_work() {
+        let mut pool = Pool::default();
+        let mut add = |doi: &str, key: &str, title: &str, cites: &[&str]| {
+            let work = Work {
+                ids: Ids {
+                    doi: Some(doi.to_owned()),
+                    openalex: Some(key.to_owned()),
+                    ..Ids::default()
+                },
+                title: title.to_owned(),
+                year: Some(2010),
+                cited_by: Some(10),
+                ..Work::default()
+            };
+            let mut record = Record::new(SourceId::OpenAlex, work);
+            record.cites = cites.iter().map(|c| (*c).to_owned()).collect();
+            pool.add(record, None);
+        };
+        add("10.1/old", "W1", "The founding paper", &[]);
+        // One service names the founding paper by its own key, another by its DOI; the second
+        // citing work lists it under both, and also cites itself by mistake of an index.
+        add(
+            "10.1/a",
+            "W2",
+            "Growth mindset in schools",
+            &["openalex:W1"],
+        );
+        add(
+            "10.1/b",
+            "W3",
+            "Growth mindset at work",
+            &[
+                "doi:10.1/old",
+                "openalex:W1",
+                "openalex:W3",
+                "doi:10.9/unknown",
+            ],
+        );
+        let all = |_: &Entry| true;
+        let r = rank(&pool, &topic(&["growth", "mindset"]), &all);
+        assert_eq!(r.seeds, [1, 2]);
+        let founding = r.main.iter().find(|s| s.at == 0).unwrap();
+        assert_eq!(founding.why.by_seeds, 2, "two citing works, three keys");
+        let own = r.main.iter().find(|s| s.at == 2).unwrap();
+        assert_eq!(
+            own.why.by_seeds, 0,
+            "a work does not count as citing itself"
+        );
+        assert_eq!(r.near.len(), 1);
+        assert_eq!(
+            (r.near[0].key.as_str(), r.near[0].by),
+            ("doi:10.9/unknown", 1)
+        );
+    }
+
+    #[test]
     fn founding_papers_lead_although_their_titles_do_not_name_the_topic() {
         let pool = pool();
-        let own = |at: usize| at < 7;
+        let own = |e: &Entry| !e.routes.is_empty();
         let r = rank(&pool, &topic(&["growth", "mindset"]), &own);
         let order: Vec<i32> = r
             .main
@@ -364,7 +435,7 @@ mod tests {
     #[test]
     fn without_a_topic_the_most_cited_lead_and_years_are_respected() {
         let pool = pool();
-        let all = |_: usize| true;
+        let all = |_: &Entry| true;
         let r = rank(&pool, &Topic::default(), &all);
         assert_eq!(r.main.len(), 8);
         assert_eq!(pool.entries()[r.main[0].at].work.year, Some(1988));

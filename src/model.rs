@@ -244,6 +244,9 @@ pub struct Venue {
     /// With hyphen: `0033-295X`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issn: Vec<String>,
+    /// For a chapter or a paper in a volume: the ISBNs of the book it is in, digits only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isbn: Vec<String>,
 }
 
 /// A place where the text of a work can be read.
@@ -275,6 +278,71 @@ pub enum CopyForm {
     Page,
 }
 
+impl CopyForm {
+    /// The word used in files and in the database.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf",
+            Self::Xml => "xml",
+            Self::Page => "page",
+        }
+    }
+
+    /// The form a word of [`CopyForm::word`] names.
+    #[must_use]
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::Pdf, Self::Xml, Self::Page]
+            .into_iter()
+            .find(|f| f.word() == word)
+    }
+}
+
+/// A subject heading that an indexer gave a work, from a controlled list such as the Medical
+/// Subject Headings (MeSH) of PubMed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heading {
+    /// The heading: "Multiple Sclerosis".
+    pub term: String,
+    /// Whether the indexer marked it as a main point of the work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub major: bool,
+    /// The aspects of the heading that the work is about: "immunology", "drug therapy".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aspects: Vec<String>,
+}
+
+/// What another work is to this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Relation {
+    /// The other work is the manuscript of this article, posted before review.
+    Preprint,
+    /// The other work is the reviewed article that this manuscript became.
+    Published,
+    /// The other work corrects this one.
+    CorrectedBy,
+    /// This work corrects the other one.
+    Corrects,
+    /// The other work retracts this one.
+    RetractedBy,
+    /// This work retracts the other one.
+    Retracts,
+    /// The other work comments on this one.
+    CommentedBy,
+    /// This work comments on the other one.
+    CommentsOn,
+}
+
+/// Another work that belongs with this one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Related {
+    /// What the other work is to this one.
+    pub is: Relation,
+    /// The other work, as a key of the kind [`Ids::keys`] gives: `doi:10.1101/2020.01.01.123`.
+    pub key: String,
+}
+
 /// The services the library can ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -291,6 +359,10 @@ pub enum SourceId {
     OpenLibrary,
     /// A file or a list that a person or an assistant handed in.
     Intake,
+    /// The paper itself: what its own file says, as fetched or handed in.
+    File,
+    /// The open index of citation links. It says which work cites which, and little else.
+    OpenCitations,
 }
 
 impl SourceId {
@@ -304,6 +376,8 @@ impl SourceId {
             Self::OpenAlex => "OpenAlex",
             Self::OpenLibrary => "Open Library",
             Self::Intake => "Handed in",
+            Self::File => "The paper itself",
+            Self::OpenCitations => "OpenCitations",
         }
     }
 
@@ -317,6 +391,8 @@ impl SourceId {
             Self::OpenAlex => "openalex",
             Self::OpenLibrary => "open-library",
             Self::Intake => "intake",
+            Self::File => "file",
+            Self::OpenCitations => "opencitations",
         }
     }
 }
@@ -359,15 +435,31 @@ pub struct Work {
     /// The publisher.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher: Option<String>,
+    /// Where the publisher is, for a book: "New York".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// The edition of a book as a number: "5". Nothing for a first or only edition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edition: Option<String>,
     /// The language as a code of two or three letters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     /// The abstract as the source indexed it.
     #[serde(default, rename = "abstract", skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    /// Subject words given by authors or indexers.
+    /// Subject words that the authors gave.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keywords: Vec<String>,
+    /// Subject headings that an indexer gave from a controlled list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headings: Vec<Heading>,
+    /// What kind of study or text it is, in the words of the service that says so: "Randomized
+    /// Controlled Trial", "Meta-Analysis", "Case Reports", "Letter".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<String>,
+    /// Other works that belong with this one: its preprint, a correction, a retraction notice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<Related>,
     /// How many works cite this one, by the highest count any source reports.
     #[serde(default)]
     pub cited_by: Option<u32>,
@@ -466,6 +558,24 @@ pub struct Record {
     /// The place in the service's own list of results, from 1, when it came from a search.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<u32>,
+    /// References that the service gives as text only, without an identifier, in its words.
+    /// They are kept so that no cited work drops out of sight.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose: Vec<String>,
+}
+
+impl Record {
+    /// What `source` said about `work`, with no references and no place in a list.
+    #[must_use]
+    pub fn new(source: SourceId, work: Work) -> Self {
+        Self {
+            source,
+            work,
+            cites: Vec::new(),
+            place: None,
+            loose: Vec::new(),
+        }
+    }
 }
 
 /// How a work came to be in a list. A work can have several routes.

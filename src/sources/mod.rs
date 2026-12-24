@@ -28,6 +28,8 @@ pub enum Can {
     ByIds,
     /// Listing the works that cite given works.
     Citing,
+    /// Listing what given works cite: their reference lists.
+    References,
     /// Counting the works that carry a phrase in the title.
     Titled,
     /// Finding the people of a given name who write about a topic.
@@ -75,6 +77,12 @@ pub trait Source: Send + Sync {
     /// Whether the source can be asked for `what`.
     fn can(&self, what: Can) -> bool;
 
+    /// Whether the source could look a work up by one of these identifiers. A publisher's index
+    /// knows works by DOI only, a catalogue of books by ISBN. Nothing is sent to find this out.
+    fn knows(&self, _ids: &Ids) -> bool {
+        true
+    }
+
     /// People whose name fits the typed words, best first.
     fn people<'a>(&'a self, _net: &'a Net, _typed: &'a str) -> Fut<'a, Vec<AuthorHit>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -118,6 +126,15 @@ pub trait Source: Send + Sync {
     /// The works with these identifiers. Unknown ones are left out.
     fn by_ids<'a>(&'a self, _net: &'a Net, _ids: &'a [Ids]) -> Fut<'a, Found> {
         Box::pin(async { Ok(Found::default()) })
+    }
+
+    /// What each of `of` cites, as far as the source knows: one record for each work it knows,
+    /// with the keys of the cited works in [`Record::cites`]. A source that describes works
+    /// gives their references along with the description, so unless it says otherwise this is
+    /// [`Source::by_ids`]. An index of links alone answers here and not there, so that it is
+    /// asked when citations are followed and not for every work of a search.
+    fn references<'a>(&'a self, net: &'a Net, of: &'a [Ids]) -> Fut<'a, Found> {
+        self.by_ids(net, of)
     }
 
     /// Works that cite any of `of`, the most cited first, at most `max`.

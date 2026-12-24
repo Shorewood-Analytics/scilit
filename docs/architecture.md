@@ -61,12 +61,37 @@ A person types words, not a query language. The rules:
 | --- | --- |
 | `intent` | reads words into a draft: identifiers, marked authors, years, and the rest |
 | `engine` | the pipeline above; the only thing an interface calls |
+| `pick` | reads which works a person points at: a number of the latest list, a range, "all", an identifier |
 | `sources` | one trait for all services; each service is one file |
 | `net` | the one door to the services: fixed addresses, HTTPS only, no following of redirects, a size limit, spacing of requests shared between copies of the program, retries, pauses |
 | `merge` | joins what sources say about the same work; records which source gave each part |
 | `rank` | the scoring above |
-| `store` | the library: one SQLite file |
+| `store` | the library: one SQLite file, and the folder of fetched files beside it |
+| `fulltext` | the shape every reader of a paper gives: paragraphs, headings, tables, reference list |
 | `cli` | the command line |
+
+## How a new part plugs in
+
+Each capability is a module of its own that every interface reaches through the engine. Six
+rules keep them apart:
+
+1. Its code lives in its own file or folder under `src/`. It adds its operations to the engine
+   in an `impl Engine` block of its own, and its queries in an `impl Store` block of its own. It
+   opens no library, no network client and no source itself.
+2. A table is added only as a new step at the end of `STEPS` in `store.rs`. An earlier step is
+   never edited, because somebody's library was made by it. A table that points to a work also
+   has its rows moved in `absorb`; a test fails when that is forgotten.
+3. Works are pointed at through `Engine::pick`, so numbers, ranges and identifiers mean the same
+   works in every command and for every interface.
+4. A command is a struct of what can be typed, and one function that returns the text to print.
+   `cli.rs` gets one line that names it and one that calls it. With `--json` it prints what the
+   engine returned.
+5. A request to one of the fixed services goes through `net`. A request to an address that
+   comes from data, such as a copy of a paper somewhere on the web, goes through a guard that
+   checks names, addresses and every redirect. A model on the person's own network is a third
+   door, with an address from that person's settings.
+6. A test needs no network and no file from the repository. Answers of services are canned, and
+   a PDF that a test needs is made in code.
 
 ## What is kept
 
@@ -78,7 +103,17 @@ holds:
   arrives;
 - every citation link, also to works that are not in the library yet. Such a link stays open
   and is closed when the cited work arrives;
-- every run with its lists and the reasons for each place.
+- every run with its lists and the reasons for each place;
+- references that a service or a paper gives as text only, so that no cited work drops out of
+  sight, with the match once one is found;
+- for a fetched paper: a line about the file, and its text paragraph by paragraph with section
+  and page, so that a search inside the texts shows the paragraph that holds the words. The
+  file itself lies in a folder beside the library, named by a checksum of its content.
+  Readings made in different ways (the publisher's XML, the text inside a PDF, a model reading
+  a picture of a page) are kept beside each other and never in place of one another.
+
+A library made by an earlier version is brought up to date when it is opened, and keeps what it
+held.
 
 A search by words keeps only the works that are about the topic. A request for an author keeps
 all of that author's works.
