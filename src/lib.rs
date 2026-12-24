@@ -5377,6 +5377,21 @@ pub mod query {
             self.node = w.widen(node);
         }
 
+        /// Both searches in one: a record has to be what each of them asks for. An empty one asks for nothing.
+        pub fn and(&self, also: &Query) -> Query {
+            let parts = |n: &Node| match n {
+                Node::And(v) => v.clone(),
+                n => vec![n.clone()],
+            };
+            let node = match (self.is_empty(), also.is_empty()) {
+                (true, _) => also.node.clone(),
+                (_, true) => self.node.clone(),
+                _ => Node::And([parts(&self.node), parts(&also.node)].concat()),
+            };
+            let typed = text::squeeze(&format!("{} {}", self.typed, also.typed));
+            Query { typed, node, notes: [&self.notes[..], &also.notes[..]].concat() }
+        }
+
         /// The query in the syntax it was read in, with every bracket shown.
         pub fn canonical(&self) -> String {
             let mut s = String::new();
@@ -7122,16 +7137,18 @@ pub mod query {
             Translation { query: words.join(" "), losses }
         }
 
-        /// First and last day of publication the search asks for, when it asks for one period only.
+        /// First and last day of publication the search asks for. Of several periods it is what they have in common, if
+        /// anything.
         pub fn period(&self) -> Option<(Option<Date>, Option<Date>)> {
             let mut parts = Vec::new();
             conjuncts(&self.node, false, &mut parts);
-            let mut found = parts.iter().filter_map(|(not, n)| match n {
+            let periods = parts.iter().filter_map(|(not, n)| match n {
                 Node::Dates { field: Field::Published | Field::Online | Field::Printed, from, to } if !not => Some((*from, *to)),
                 _ => None,
             });
-            let first = found.next();
-            if found.next().is_some() { None } else { first }
+            let (from, to) = periods
+                .reduce(|a, b| (a.0.into_iter().chain(b.0).max_by_key(|d| d.low()), a.1.into_iter().chain(b.1).min_by_key(|d| d.high())))?;
+            from.zip(to).is_none_or(|(a, b)| a.low() <= b.high()).then_some((from, to))
         }
     }
 
@@ -24841,6 +24858,9 @@ pub mod library {
     pub struct Search {
         /// As the person typed it, in PubMed's way of writing searches or in plain words.
         pub typed: String,
+        /// A second search that is joined to it with AND, such as `2015:2026[dp] AND english[la]`: what a [`Profile`]
+        /// always asks for.
+        pub always: String,
         /// Services to ask. The library itself is searched in any case.
         pub sources: Vec<Source>,
         pub order: Order,
@@ -24858,6 +24878,7 @@ pub mod library {
         fn default() -> Search {
             Search {
                 typed: String::new(),
+                always: String::new(),
                 sources: vec![Source::PubMed],
                 order: Order::Best,
                 limit: 100,
@@ -24913,6 +24934,31 @@ pub mod library {
     }
 
     impl Library {
+        /// How a search is read, with the names that the library knows for its words, and joined with what a profile
+        /// always asks for.
+        pub async fn reads(&self, typed: &str, always: &str) -> Result<Query> {
+            let q = self.db.widened(typed).await?;
+            Ok(q.and(&self.always(&q, always).await?))
+        }
+
+        /// What a profile always asks for, ready to be joined to a search. Mistakes in it are said to be in the profile.
+        async fn always(&self, typed: &Query, always: &str) -> Result<Query> {
+            let mut q = self.db.widened(always).await?;
+            if q.is_empty() && !always.trim().is_empty() {
+                return Err(Error::input(format!(
+                    "The profile always asks for \"{always}\", and I cannot read that as a search. Correct it with: lit profile set always"
+                )));
+            }
+            q.notes.iter_mut().for_each(|n| n.text = format!("In the profile, after \"always\": {}", n.text));
+            if typed.period().is_some() && q.period().is_some() && typed.and(&q).period().is_none() {
+                let text = format!(
+                    "Your search and the profile, which always asks for \"{always}\", have no day of publication in common, so little or nothing can be found. To search without the profile, add --no-profile."
+                );
+                q.notes.push(query::Note { text, changed: false });
+            }
+            Ok(q)
+        }
+
         /// Searches the library and the services asked for, joins what they find, and writes down what was done.
         pub async fn search(&self, ask: &Search) -> Result<Found> {
             let r = self.search_as(ask, None).await;
@@ -24921,12 +24967,16 @@ pub mod library {
 
         /// `again` is the number of the search that this one repeats.
         async fn search_as(&self, ask: &Search, again: Option<i32>) -> Result<Found> {
-            let q = self.db.widened(&ask.typed).await?;
-            let mut notes: Vec<String> = q.notes.iter().map(|n| n.text.clone()).collect();
-            if q.is_empty() {
+            let typed = self.db.widened(&ask.typed).await?;
+            let texts = |q: &Query| q.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+            if typed.is_empty() {
+                let mut notes = texts(&typed);
                 notes.push("There is nothing to search for. Type some words, for example: lit search heart failure".into());
                 return Err(Error::input(notes.join("\n")));
             }
+            let always = self.always(&typed, &ask.always).await?;
+            let q = typed.and(&always);
+            let mut notes = texts(&q);
             if ask.strict && q.was_changed() {
                 return Err(Error::input(format!("The search is not clear, so nothing was sent:\n{}", notes.join("\n"))));
             }
@@ -24963,7 +25013,7 @@ pub mod library {
                 Some(p) => Some(Arc::new(self.db.item_ids(p).await?.into_iter().collect::<HashSet<i32>>())),
                 None => None,
             };
-            let (own, report, perhaps) = self.search_own(&q, among, ask.order, limit, lists.iter().all(Vec::is_empty))?;
+            let (own, report, perhaps) = self.search_own(&typed, &always, among, ask.order, limit, lists.iter().all(Vec::is_empty))?;
             reports.push(report);
             lists.push(own);
 
@@ -25012,17 +25062,19 @@ pub mod library {
             Ok(Found { run, read_as: q.explain(), notes, reports, hits, unconfirmed, perhaps, query: q })
         }
 
-        /// The library's own answer.
+        /// The library's own answer. Only what was typed is loosened when nothing matches.
         #[allow(clippy::type_complexity)]
         fn search_own(
             &self,
-            q: &Query,
+            typed: &Query,
+            always: &Query,
             among: Option<Arc<HashSet<i32>>>,
             order: Order,
             limit: usize,
             widen: bool,
         ) -> Result<(Vec<i32>, Report, Vec<(String, String)>)> {
             let index = &self.inner.index;
+            let q = typed.and(always);
             let (plan, left_out) = q.plan();
             let mut found = index.search(&plan, among.clone(), order, 0, limit)?;
             let mut r = Report { name: "your library".into(), sent: q.canonical(), notes: left_out, ..Default::default() };
@@ -25035,14 +25087,14 @@ pub mod library {
                         perhaps.push((w.to_owned(), s));
                     }
                 }
-                let (node, note) = match q.loosen() {
+                let (node, note) = match typed.loosen() {
                     Some(Looser::Words(n)) => (n, "Nothing holds these words side by side, so papers that hold all of them are shown."),
                     Some(Looser::Most(v)) => {
                         (query::Node::Or(v), "No paper holds all of these words, so those that hold most of them come first.")
                     }
                     None => return Ok((Vec::new(), Report { total: Some(0), ..r }, perhaps)),
                 };
-                let plan = Query { node, ..q.clone() }.plan().0;
+                let plan = Query { node, ..typed.clone() }.and(always).plan().0;
                 found = index.search(&plan, among, order, 0, limit)?;
                 if found.total > 0 {
                     r.notes.push(note.to_owned());
@@ -25118,6 +25170,8 @@ pub mod library {
         pub limit: usize,
         /// Only papers that match this search.
         pub filter: String,
+        /// Joined to it like [`Search::always`].
+        pub always: String,
         /// Links that were asked for within so many days are taken from the library.
         pub days: i64,
         /// Project that gets the papers of the list.
@@ -25137,6 +25191,7 @@ pub mod library {
                 most: 0,
                 limit: 100,
                 filter: String::new(),
+                always: String::new(),
                 days: 30,
                 into: None,
             }
@@ -25511,10 +25566,11 @@ pub mod library {
                 return Err(Error::input("There is no paper to start from."));
             }
             let limit = ask.limit.clamp(1, 10_000);
-            let filter = if ask.filter.trim().is_empty() { None } else { Some(self.db.widened(&ask.filter).await?) };
-            if filter.as_ref().is_some_and(Query::is_empty) {
+            let only = self.db.widened(&ask.filter).await?;
+            if only.is_empty() && !ask.filter.trim().is_empty() {
                 return Err(Error::input(format!("I cannot read \"{}\" as a search.", ask.filter)));
             }
+            let filter = Some(only.and(&self.always(&only, &ask.always).await?)).filter(|q| !q.is_empty());
             let (net, closed) = self.way_out(ask.into, &own.keys().copied().collect::<Vec<_>>()).await?;
             let mut notes: Vec<String> = filter.iter().flat_map(|q| q.notes.iter().map(|n| n.text.clone())).collect();
             notes.extend(closed.as_deref().map(only_own_links));
@@ -26786,7 +26842,8 @@ pub mod library {
             let reasons = match run.kind {
                 RunKind::Search => {
                     let asked = run.detail.get("reports").and_then(|r| r.as_array()).map_or(0, Vec::len);
-                    Reasons::search(self.db.widened(&run.typed).await?, &hits, asked > 2, places)
+                    let ask: Search = serde_json::from_value(part("ask")).unwrap_or_default();
+                    Reasons::search(self.reads(&run.typed, &ask.always).await?, &hits, asked > 2, places)
                 }
                 RunKind::Chain => {
                     let mut ask: Chain = serde_json::from_value(part("ask")).unwrap_or_default();
@@ -27232,7 +27289,7 @@ pub mod words {
 
     /// Advice for the terminal, and what a page and a program are told in its place. What ends in a line break takes the
     /// rest of the line with it.
-    const ADVICE: [[&str; 3]; 28] = [
+    const ADVICE: [[&str; 3]; 30] = [
         [
             "Add --offline to search your library alone, or --online to send",
             "Untick all services to search your library alone, or tick “Go online” to send",
@@ -27289,6 +27346,8 @@ pub mod words {
         ],
         ["Try: lit fetch, or lit read file.pdf", "Get it, or read a file in.", "Get it, or read a file in."],
         ["Choose with: lit confirm\n", "Choose below.", "To choose, confirm one of them."],
+        ["Correct it with: lit profile set always", "Correct it on the page “Profile”.", "Correct it in the profile."],
+        ["add --no-profile.", "tick “Without my profile”.", "set \"no_profile\" to true."],
     ];
 
     impl Reader {
@@ -27822,9 +27881,15 @@ pub mod words {
         out
     }
 
+    /// What a profile added to an earlier search or chain.
+    pub fn always(r: &Run) -> Option<&str> {
+        r.detail.pointer("/ask/always").and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+
     /// An earlier search, chain or import in one line.
     pub fn past(r: &Run) -> String {
-        format!("{} {}: {} ({}, found {})", run_name(r.kind), r.id, r.typed, when(&r.at), number(r.found))
+        let always = always(r).map(|a| format!(", always {a}")).unwrap_or_default();
+        format!("{} {}: {}{always} ({}, found {})", run_name(r.kind), r.id, r.typed, when(&r.at), number(r.found))
     }
 
     /// One request that was sent, cut to `longest` letters.
@@ -27872,13 +27937,20 @@ pub mod words {
     /// Where the data come from. The U.S. National Library of Medicine asks for the address to be shown.
     pub const SOURCE: &str = "PubMed and MeSH data come from the U.S. National Library of Medicine; its terms: https://www.ncbi.nlm.nih.gov/About/disclaimer.html";
 
+    /// What the papers of a chain had to match: the search typed for it, and what a profile always asks for.
+    pub fn narrowed(a: &Chain) -> String {
+        let both = [&a.filter, &a.always].into_iter().filter(|s| !s.trim().is_empty()).map(|s| format!("\"{s}\""));
+        both.collect::<Vec<_>>().join(" and ")
+    }
+
     /// How an earlier search, chain or import was done, from what was written down about it.
     pub fn run(r: &Run) -> Vec<Point> {
         let mut out = vec![
             Point::new(format!("{} {}, {} by {}", run_name(r.kind), r.id, when(&r.at), r.who)),
             Point::new(format!("Typed: {}", r.typed)),
-            Point::new(format!("Found: {}", papers(r.found))),
         ];
+        out.extend(always(r).map(|a| Point::new(format!("From a profile: always {a}"))));
+        out.push(Point::new(format!("Found: {}", papers(r.found))));
         if let Some(q) = r.detail.get("read_as").and_then(Value::as_str) {
             out.push(Point::new(format!("Read as: {q}")));
         }
@@ -27902,7 +27974,7 @@ pub mod words {
         let ask = r.detail.get("ask").and_then(|a| serde_json::from_value::<Chain>(a.clone()).ok());
         if let Some(a) = ask.filter(|_| r.kind == RunKind::Chain) {
             if let Some(m) = count("matching") {
-                out.push(Point::new(format!("Of these match \"{}\": {}", a.filter, papers(m))));
+                out.push(Point::new(format!("Of these match {}: {}", narrowed(&a), papers(m))));
             }
             let way = match (a.want.references, a.want.citing) {
                 (true, false) => "only what they cite",
@@ -28925,7 +28997,8 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let within = self.project_id(&a.within).await?;
             let into = self.project_id(&a.to).await?;
             let sources = if self.lib.net.is_offline() && !self.lib.may_send { Vec::new() } else { sources };
-            let found = self.lib.search(&Search { typed, sources, order, limit: a.most, within, into, strict: a.strict }).await?;
+            let ask = Search { typed, sources, order, limit: a.most, within, into, strict: a.strict, ..Default::default() };
+            let found = self.lib.search(&ask).await?;
 
             let mut s = String::new();
             notes(&mut s, &found.notes);
@@ -29035,7 +29108,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let r = self.lib.chain(&ask).await?;
             let mut s = format!("Started from {}. Their links lead to {}.\n", papers(own.len()), papers(r.total));
             if let Some(m) = r.matching {
-                put!(s, "{} of the {} compared match \"{}\".", number(m), number(r.judged), a.only);
+                put!(s, "{} of the {} compared match {}.", number(m), number(r.judged), words::narrowed(&ask));
             }
             r.coverage.iter().for_each(|c| s.push_str(&words::coverage(c).to_string()));
             if r.coverage.iter().any(|c| c.notes.iter().any(|n| n.0.contains("the newest"))) {

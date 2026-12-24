@@ -9,7 +9,7 @@ use litgraph::db::{Asked, Project, Retraction};
 use litgraph::ids::{FIRST_LOCAL_ID, Id};
 use litgraph::library::*;
 use litgraph::model::*;
-use litgraph::net::Want;
+use litgraph::net::{Net, Want};
 use litgraph::query::Order;
 use litgraph::words::Reader;
 use litgraph::{Error, export, refs};
@@ -149,6 +149,89 @@ fn a_search_of_the_library_says_what_is_new_the_next_time() {
         lib.db.add_items(within, &[13, 12]).await.unwrap();
         let found = lib.search(&Search { within: Some(within), sources: vec![Source::PubMed], ..ask }).await.unwrap();
         assert_eq!(found.hits.iter().map(|h| h.id).collect::<Vec<_>>(), [12]);
+        assert_eq!(sent(&lib).await, Vec::<String>::new());
+    });
+}
+
+#[test]
+#[ignore = "needs PostgreSQL"]
+fn what_a_profile_always_asks_for_is_joined_to_what_was_typed() {
+    with_database(async |s| {
+        let lib = library(s).await;
+        let mut old = work(Source::PubMed, &[Id::Pmid(14)], "CRISPR and kidneys, long ago");
+        old.date = Date::new(2010, 5, 0);
+        lib.db.put(vec![old]).await.unwrap();
+        let always = "2015:2026[dp]";
+        let ask = Search { typed: "crispr OR kidneys".into(), always: always.into(), sources: vec![], limit: 10, ..Default::default() };
+        let ids = |f: &Found| {
+            let mut v: Vec<i32> = f.hits.iter().map(|h| h.id).collect();
+            v.sort_unstable();
+            v
+        };
+        let found = lib.search(&ask).await.unwrap();
+        assert_eq!(ids(&found), [11, 12, 13], "the typed words stand in brackets of their own");
+        assert_eq!(ids(&lib.search(&Search { always: String::new(), ..ask.clone() }).await.unwrap()), [11, 12, 13, 14]);
+        // What was typed stays as it was typed, and what was added to it is shown beside it.
+        assert_eq!((found.run.typed.as_str(), found.run.detail["ask"]["always"].as_str()), ("crispr OR kidneys", Some(always)));
+        assert!(found.run.detail["read_as"].as_str().unwrap().ends_with(") AND 2015:2026[dp]"), "{}", found.run.detail);
+        let read = found.read_as.to_string();
+        assert!(read.contains("2015") && read.contains("crispr"), "{read}");
+        let told: Vec<String> = litgraph::words::run(&found.run).iter().map(|p| p.text.clone()).collect();
+        assert_eq!(told[1..3], ["Typed: crispr OR kidneys", "From a profile: always 2015:2026[dp]"]);
+        assert!(litgraph::words::past(&found.run).contains(": crispr OR kidneys, always 2015:2026[dp] ("));
+        // The same again, and a look at the old list.
+        let (again, new) = lib.again(found.run.id).await.unwrap();
+        assert_eq!((ids(&again), new.len(), again.run.detail["ask"]["always"].as_str()), (vec![11, 12, 13], 0, Some(always)));
+        let (_, _, why) = lib.list(found.run.id, false).await.unwrap();
+        let papers = lib.db.get(&[13, 14]).await.unwrap();
+        assert!(why.of(&papers[0]).0.is_empty() && !why.of(&papers[1]).0.is_empty(), "the old one does not hold all that was asked");
+
+        // When no paper holds all of the words, the words give way, not the profile.
+        let some = Search { typed: "crispr kidneys zebrafish".into(), ..ask.clone() };
+        let found = lib.search(&Search { always: String::new(), ..some.clone() }).await.unwrap();
+        assert!(ids(&found).contains(&14) && found.reports[0].notes.iter().any(|n| n.contains("most of them")), "{:?}", found.reports);
+        assert_eq!(ids(&lib.search(&some).await.unwrap()), [11, 12, 13]);
+
+        // Mistakes in it are mistakes in the profile.
+        let say = async |always: &str| match lib.search(&Search { always: always.into(), ..ask.clone() }).await {
+            Ok(f) => (ids(&f), f.notes.join("\n")),
+            Err(e) => (Vec::new(), e.to_string()),
+        };
+        let (found, said) = say("2015:2026[dp] AND (crispr").await;
+        assert!(found == [11, 12] && said.starts_with("In the profile, after \"always\": "), "{said}");
+        let (found, said) = say("[dp]").await;
+        assert!(found.is_empty() && said.contains("profile") && said.contains("lit profile set always"), "{said}");
+        let (found, said) = say("1990:2000[dp]").await;
+        assert!(found.is_empty() && said.is_empty(), "nothing was typed that goes against it: {said}");
+        let dated = Search { typed: "crispr 2019:2021[dp]".into(), always: "1990:2000[dp]".into(), ..ask.clone() };
+        let found = lib.search(&dated).await.unwrap();
+        assert!(found.hits.is_empty() && found.notes[0].contains("no day of publication in common"), "{:?}", found.notes);
+        assert!(lib.search(&Search { typed: " ".into(), ..ask.clone() }).await.is_err(), "a profile alone is no search");
+        let strict = Search { always: "2015:2026[dp] AND (crispr".into(), strict: true, ..ask.clone() };
+        assert!(lib.search(&strict).await.unwrap_err().to_string().contains("In the profile"));
+
+        // A private project stays private, whatever its profile says.
+        let p = Project { name: "Secret plans".into(), private: true, reviewers: 1, ..Default::default() };
+        let p = lib.db.add_project(&p).await.unwrap().id;
+        let all = Search { sources: Net::SEARCHABLE.to_vec(), into: Some(p), ..ask.clone() };
+        assert!(lib.search(&all).await.unwrap_err().to_string().contains("Secret plans"));
+
+        // A chain keeps what matches both what was typed for it and the profile.
+        lib.db.add_links(&[(20, vec![11, 13, 14])], Source::OpenAlex, true).await.unwrap();
+        let mut here = lib.clone();
+        here.net = here.net.offline();
+        let chain = Chain { typed: "20".into(), sets: vec![vec![20]], always: always.into(), ..Default::default() };
+        let kept = async |filter: &str| {
+            let r = here.chain(&Chain { filter: filter.into(), ..chain.clone() }).await.unwrap();
+            let mut v: Vec<i32> = r.list.iter().map(|l| l.id).collect();
+            v.sort_unstable();
+            (v, litgraph::words::run(&r.run).iter().map(|p| p.text.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(kept("").await.0, [11, 13]);
+        let (list, told) = kept("crispr OR zebrafish").await;
+        assert_eq!(list, [11]);
+        assert!(told.contains(&"Of these match \"crispr OR zebrafish\" and \"2015:2026[dp]\": 1 paper".to_owned()), "{told:?}");
+        assert!(here.chain(&Chain { filter: "[ti]".into(), ..chain.clone() }).await.is_err(), "an unreadable filter is no filter");
         assert_eq!(sent(&lib).await, Vec::<String>::new());
     });
 }

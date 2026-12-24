@@ -391,6 +391,44 @@ fn a_search_that_finds_nothing_can_be_loosened() {
     assert!(matches!(q.node, Node::Term(_)));
 }
 
+#[test]
+fn a_second_search_is_joined_as_if_each_stood_in_brackets() {
+    let both = |a: &str, b: &str| Query::parse(a).and(&Query::parse(b));
+    for (typed, always, pubmed) in [
+        ("BRCA1 OR zebrafish", "2015:2026[dp] AND english[la]", "(BRCA1 OR zebrafish) AND 2015:2026[dp] AND english[la]"),
+        ("asthma", "mice OR rats", "asthma AND (mice OR rats)"),
+        ("asthma NOT mice", "humans[mh] NOT review[pt]", "(asthma NOT mice) AND (humans[mh] NOT review[pt])"),
+        ("NOT mice", "2015:2026[dp]", "(all[sb] NOT mice) AND 2015:2026[dp]"),
+        ("asthma 2019[dp]", "2015:2026[dp]", "asthma AND 2019[dp] AND 2015:2026[dp]"),
+        ("asthma", "", "asthma"),
+        ("", "2015:2026[dp]", "2015:2026[dp]"),
+    ] {
+        let q = both(typed, always);
+        assert_eq!(q.to_pubmed().query, pubmed, "{typed} + {always}");
+        assert_eq!(q.node.clone(), Query::parse(&q.canonical()).node, "and it reads back as the same search: {}", q.canonical());
+    }
+    assert!(both("", " ").is_empty());
+    let q = both("asthma[xyz]", "mice[xyz]");
+    assert_eq!((q.notes.len(), q.was_changed(), q.typed.as_str()), (2, true, "asthma[xyz] mice[xyz]"), "{:?}", q.notes);
+}
+
+#[test]
+fn several_periods_are_what_they_have_in_common() {
+    for (typed, from, to) in [
+        ("asthma 2019:2021[dp] AND 2015:2020[dp]", "2019", "2020"),
+        ("2015:2026[dp] AND 2020/03[dp]", "2020/3", "2020/3"),
+        ("2015:3000[dp] AND 2020/03/05:2026[dp] AND 2018:2024[dp]", "2020/3/5", "2024"),
+        ("asthma 2019:2021[dp]", "2019", "2021"),
+    ] {
+        let Some((Some(a), Some(b))) = Query::parse(typed).period() else { panic!("{typed}") };
+        let day = |s: &str| read_dates(s).unwrap();
+        assert_eq!((a.low(), b.high()), (day(from).0.unwrap().low(), day(to).1.unwrap().high()), "{typed}");
+    }
+    for none in ["asthma", "2015:2018[dp] AND 2020[dp]", "asthma OR 2020[dp]", "asthma NOT 2020[dp]"] {
+        assert_eq!(Query::parse(none).period(), None, "{none}");
+    }
+}
+
 /// Every tag PubMed accepts, checked one by one against the live service on 23 December 2026.
 const PUBMED_TAGS: &str = "all|all fields|ti|titl|title|tiab|title/abstract|tw|word|text word|text|tt|transliterated title|mh|mesh|\
     mesh terms|mh:noexp|mesh:noexp|mesh terms:noexp|majr|mesh major topic|majr:noexp|mesh major topic:noexp|sh|subh|mesh subheading|\
