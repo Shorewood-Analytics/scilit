@@ -596,6 +596,29 @@ fn what_is_typed_counts_before_the_project_the_person_and_the_program() {
 }
 
 #[test]
+fn a_saved_length_is_told_only_when_a_list_looks_different() {
+    for (show, all, from, part, told) in [
+        ("5", 12, 1, 0..5, true),
+        ("5", 12, 0, 0..5, true),
+        ("5", 12, 6, 5..10, true),
+        ("5", 12, 11, 10..12, false),
+        ("5", 5, 1, 0..5, false),
+        ("50", 30, 1, 0..30, true),
+        ("50", 20, 1, 0..20, false),
+        ("all", 30, 1, 0..30, true),
+        ("all", 30, 15, 14..30, false),
+        ("5", 12, 13, 12..12, false),
+        ("5", 12, usize::MAX, 12..12, false),
+        ("5", 0, 1, 0..0, false),
+    ] {
+        let mut j = join([(Whose::Person, profile(&["show", show, "abstracts", "yes"]))]);
+        let found = j.part(all, from);
+        assert_eq!((found.clone(), j.changed.contains("show")), (part, told), "{show} of {all} from {from}");
+        assert_eq!(j.changed.contains("abstracts"), !found.is_empty(), "nothing looks different where nothing is shown");
+    }
+}
+
+#[test]
 #[ignore = "needs PostgreSQL"]
 fn people_and_projects_keep_parameters_of_their_own() {
     with_database(async |s| {
@@ -954,9 +977,17 @@ fn the_commands_go_by_what_is_saved() {
             ("chain project:Heart review", 0, &["From the profile of \"Heart review\": rounds 2"], &["order"]),
             ("chain pmid:11 --to Heart_review", 0, &["From the profile of \"Heart review\": rounds 2"], &["order"]),
             ("related pmid:14 --to Heart_review", 0, &["\"Heart review\": abstracts yes."], &["rounds", "always"]),
+            ("profile set format csv for Heart review", 0, &[], &[]),
+            (
+                "export project:Heart review",
+                0,
+                &["From the profile of \"Heart review\": format csv.\n", "Editing works in mice"],
+                &["TY  -"],
+            ),
             // Chains and related papers.
+            ("profile set links openalex", 0, &["links OpenAlex"], &[]),
             ("profile set direction to forward", 0, &["direction forward"], &[]),
-            ("chain pmid:11", 0, &["always 2015:2026[dp]; direction forward.\n"], &["rounds", "\n1. "]),
+            ("chain pmid:11", 0, &["always 2015:2026[dp]; direction forward.\n"], &["links OpenAlex", "rounds", "\n1. "]),
             ("chain pmid:11 --both", 0, &["match \"2015:2026[dp]\"", "Kidneys"], &["direction", "long ago"]),
             ("chain pmid:11 --back --no-profile", 0, &["long ago"], &["From", "match"]),
             ("profile set follow: 7", 0, &["Saved in your profile: follow 7."], &[]),
@@ -997,6 +1028,9 @@ fn the_commands_go_by_what_is_saved() {
         let a = lit(s, &["export", "pmid:11", "--offline"]);
         assert!(a.result.starts_with("@article{") && a.text.contains("From your profile: format bibtex."), "{}", a.text);
         assert!(lit(s, &["export", "pmid:11", "--as", "ris"]).text.starts_with("TY  - JOUR"));
+        for option in ["--quiet", "--json"] {
+            assert!(!lit(s, &["export", "pmid:11", option]).text.contains("From your profile"), "{option}");
+        }
 
         // As data: the values that count, and where each came from.
         let data = |args: &[&str]| -> serde_json::Value { serde_json::from_str(&lit(s, args).result).unwrap() };
@@ -1016,15 +1050,32 @@ fn the_commands_go_by_what_is_saved() {
         let again = lit(s, &["again", &run, "--offline"]);
         assert!(again.text.contains("\"crispr, always 2015:2026[dp]\": 0 papers"), "{}", again.text);
 
+        // It is shown the way that its project wants it.
+        let found = data(&["crispr", "--to", "Heart review", "--no-profile", "--json", "--offline"]);
+        lib.db.put(vec![with_abstract(work(Source::PubMed, &[Id::Pmid(15)], "CRISPR once more"), "This is new.")]).await.unwrap();
+        let again = lit(s, &["again", &found["search"]["run"]["id"].to_string(), "--offline"]);
+        assert!(again.text.starts_with("From the profile of \"Heart review\": abstracts yes.\n"), "{}", again.text);
+        assert!(again.text.contains("This is new."), "{}", again.text);
+
         // Every change says how to undo it, in words that a shell can take.
-        let saved = async || lib.db.profile(None).await.unwrap().unwrap().params;
+        lib.db.add_project(&Project { name: "Ben's (old) list".into(), reviewers: 1, ..Default::default() }).await.unwrap();
+        assert_eq!(lit(s, &["profile", "set", "links", "icite, openalex", "for", "Ben's (old) list"]).code, 0);
+        let saved = async || s.ask("SELECT string_agg(params::text, ' ' ORDER BY who, project_id) FROM lit.profile").await;
         let always = "\"Alzheimer's disease\"[ti] OR (crispr* AND 2015:2026[dp])";
         assert_eq!(lit(s, &["profile", "set", "always", always]).code, 0);
         let before = saved().await;
-        assert_eq!(before["always"], always);
-        for change in ["profile set always none", "profile set show 9", "profile copy Heart review to mine", "profile unset all"] {
+        assert_eq!(lib.db.profile(None).await.unwrap().unwrap().params["always"], always);
+        for change in [
+            "profile set always none",
+            "profile set show 9",
+            "profile copy Heart review to mine",
+            "profile copy mine to Ben's (old) list",
+            "profile set rounds 4 for Ben's (old) list",
+            "profile unset all for Heart review",
+            "profile unset all",
+        ] {
             let a = lit(s, &change.split(' ').collect::<Vec<_>>());
-            assert!(a.code == 0 && lib.db.profile(None).await.unwrap().is_none_or(|p| p.params != before), "{change}: {}", a.text);
+            assert!(a.code == 0 && saved().await != before, "{change}: {}", a.text);
             for line in a.text.lines().filter_map(|l| l.strip_prefix("To undo: ").or(l.strip_prefix("    and: "))) {
                 assert_eq!(copied(s, line).code, 0, "{line}");
             }

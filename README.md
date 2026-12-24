@@ -11,7 +11,7 @@ Find, connect and organise scholarly literature, from one Rust library and one c
 - **Read papers** as PDF or as the XML of PubMed Central: title, abstract, sections, reference list, and every sentence that cites a reference.
 - **Check** papers and reference lists for retractions, corrections and expressions of concern.
 - **Organise** papers in projects with screening by two people, notes, tags, and export to RIS, BibTeX, CSL-JSON, CSV, APA and Vancouver.
-- **Remember what you want**: which services to ask, only papers since 2015, how far to follow citations. You save it once, for yourself or for a project. What you type counts first, then what the project has saved, then what you have saved, and every result says what was added.
+- **Remember what you want**: which services to ask, only papers since 2015, how far to follow citations. You save it once, for yourself or for a project. What you type counts first, then what is saved for the project, then what is saved for you. Every result says which of these made a difference.
 - **Know biomedical names**: MeSH with its narrower terms, gene symbols and aliases, variants (`p.Arg158Cys` is `R158C`), rsIDs and dataset numbers.
 
 ## What leaves your computer

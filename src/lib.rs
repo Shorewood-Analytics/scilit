@@ -15723,7 +15723,9 @@ CREATE VIEW lit.paper AS
                 return Err(Error::Database(format!("PostgreSQL {} is too old; version 14 or newer is needed.", have / 10_000)));
             }
             async fn step(c: &(impl tokio_postgres::GenericClient + Sync)) -> Result<usize> {
-                let there: bool = c.query_one("SELECT to_regclass('lit.meta') IS NOT NULL", &[]).await.map_err(fail)?.get(0);
+                // Not `to_regclass`: a connection that had to wait can still remember that there was nothing.
+                let sql = "SELECT EXISTS (SELECT FROM pg_tables WHERE schemaname = 'lit' AND tablename = 'meta')";
+                let there: bool = c.query_one(sql, &[]).await.map_err(fail)?.get(0);
                 if !there {
                     return Ok(0);
                 }
@@ -27208,6 +27210,11 @@ pub mod library {
             Ok(())
         }
 
+        /// How many papers or searches a list shows at once.
+        pub fn at_once(&self) -> usize {
+            self.show.filter(|n| *n > 0).unwrap_or(usize::MAX)
+        }
+
         /// What is said here, by the name of the parameter.
         fn map(&self) -> Map<String, Value> {
             let Ok(Value::Object(mut all)) = serde_json::to_value(self) else { return Map::new() };
@@ -27313,6 +27320,33 @@ pub mod library {
         pub fn only(mut self, names: &[&str]) -> Joined {
             self.whose.retain(|n, _| names.contains(&n.as_str()));
             self
+        }
+
+        /// Reports only what a search made use of.
+        pub fn of_search(self, found: &Found) -> Joined {
+            // The last report is that of the library itself.
+            let asked = if found.reports.len() > 1 { "services" } else { "" };
+            self.only(&["always", asked, "order", "most", "show", "abstracts"])
+        }
+
+        /// Reports only what a chain made use of.
+        pub fn of_chain(self, found: &Chained) -> Joined {
+            let asked = if found.coverage.is_empty() { "" } else { "links" };
+            let further = if self.values.rounds > Some(1) { "follow" } else { "" };
+            self.only(&["always", asked, "direction", "rounds", further, "keep", "show", "abstracts"])
+        }
+
+        /// Which of so many papers are shown when a list starts at this number. What is saved about lists is reported from
+        /// then on only if this one looks different because of it.
+        pub fn part(&mut self, all: usize, from: usize) -> std::ops::Range<usize> {
+            let (start, most) = (from.saturating_sub(1).min(all), self.values.at_once());
+            if all - start <= most.min(Profile::program().at_once()) {
+                self.changed.remove("show");
+            }
+            if start == all {
+                self.changed.remove("abstracts");
+            }
+            start..start.saturating_add(most).min(all)
         }
 
         /// The parameters that are reported, for a list or a form.
@@ -29572,11 +29606,6 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         quiet: bool,
     }
 
-    /// How many papers are shown at once.
-    fn at_once(p: &Profile) -> usize {
-        p.show.filter(|n| *n > 0).unwrap_or(usize::MAX)
-    }
-
     /// How long a list has to be: as long as it is to be kept. A wish to see more makes it longer only when it counts more
     /// than that: typed more than saved, and saved more than the program's own.
     fn length(p: &mut Joined, from: usize) -> usize {
@@ -29815,18 +29844,9 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         /// papers of this list.
         async fn page(&self, ids: &[i32], from: usize, p: &mut Joined, why: &Reasons) -> Result<(String, Vec<Value>)> {
             self.lib.db.set_shown(ids).await?;
-            let from = from.max(1) - 1;
-            let most = at_once(&p.values);
-            let some: Vec<i32> = ids.iter().copied().skip(from).take(most).collect();
-            // What is saved about lists is worth a word only when this one looks different because of it.
-            if ids.len().saturating_sub(from) <= most.min(at_once(&Profile::program())) {
-                p.changed.remove("show");
-            }
-            if some.is_empty() {
-                p.changed.remove("abstracts");
-            }
+            let part = p.part(ids.len(), from);
             let (mut text, mut data, mut bare) = (String::new(), Vec::new(), false);
-            for r in self.lib.rows(&some, from + 1).await? {
+            for r in self.lib.rows(&ids[part.clone()], part.start + 1).await? {
                 let (lines, more) = r.paper.as_ref().map(|w| why.of(w)).unwrap_or_default();
                 bare |= r.paper.is_none();
                 text.push_str(&words::row(&r, lines, p.values.abstracts == Some(true)).to_string());
@@ -29835,11 +29855,11 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             if bare {
                 text.push_str("\nTo fetch the records of papers known by number only: lit list --online\n");
             }
-            let next = from + some.len() + 1;
-            if some.is_empty() && !ids.is_empty() {
+            if part.is_empty() && !ids.is_empty() {
                 put!(text, "The list ends at number {}.", ids.len());
-            } else if next <= ids.len() {
-                put!(text, "\nShown: {} to {} of {}. For more: lit list --from {next}", from + 1, next - 1, number(ids.len()));
+            } else if part.end < ids.len() {
+                let (last, all) = (part.end, number(ids.len()));
+                put!(text, "\nShown: {} to {last} of {all}. For more: lit list --from {}", part.start + 1, last + 1);
             }
             Ok((text, data))
         }
@@ -29859,9 +29879,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 ask.sources.clear();
             }
             let found = self.lib.search(&ask).await?;
-            // The last report is that of the library itself.
-            let asked = if found.reports.len() > 1 { "services" } else { "" };
-            let mut p = p.only(&["always", asked, "order", "most", "show", "abstracts"]);
+            let mut p = p.of_search(&found);
 
             let mut s = written(&words::found(&found));
             let ids: Vec<i32> = found.hits.iter().map(|h| h.id).collect();
@@ -29952,8 +29970,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             };
             let own: BTreeSet<i32> = ask.sets.iter().flatten().copied().collect();
             let r = self.lib.chain(&ask).await?;
-            let (asked, further) = (if r.coverage.is_empty() { "" } else { "links" }, if ask.rounds > 1 { "follow" } else { "" });
-            let mut p = p.only(&["always", asked, "direction", "rounds", further, "keep", "show", "abstracts"]);
+            let mut p = p.of_chain(&r);
             let mut s = written(&words::chained(&r, own.len(), &words::narrowed(&ask)));
             if !r.list.is_empty() {
                 put!(s, "\nThe {} most promising, chain {}:\n", number(r.list.len()), r.run.id);
@@ -30003,7 +30020,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             }
             let mut s = String::new();
             if self.online {
-                let mut some: Vec<i32> = ids.iter().copied().skip(view.from.max(1) - 1).take(at_once(&p.values)).collect();
+                let mut some = ids[p.part(ids.len(), view.from)].to_vec();
                 notes(&mut s, &self.lib.complete(&mut some).await?.1);
                 ids = self.lib.db.current(&ids).await?;
             }
@@ -30640,7 +30657,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let s = self.lib.export(&ids, p.values.format.unwrap_or_default(), abstracts).await?;
             let Some(file) = out else {
                 // What is printed here is a file for another program, so this is said beside it.
-                words::saved(&p).iter().filter(|_| !self.quiet).for_each(|l| eprintln!("{l}"));
+                words::saved(&p).iter().filter(|_| !self.quiet && !self.json).for_each(|l| eprintln!("{l}"));
                 return Ok(Answer { json: json!({ "text": s, "profile": p }), text: s });
             };
             if file.exists() {
@@ -30660,7 +30677,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             }
             let project = self.project_id(&project).await?;
             let p = self.joined(typed([("show", &show)])?, project.as_slice()).await?.only(&["show"]);
-            let most = at_once(&p.values);
+            let most = p.values.at_once();
             let mut runs = self.lib.db.runs(project, i64::try_from(most.saturating_add(1)).unwrap_or(i64::MAX)).await?;
             let more = runs.len() > most;
             runs.truncate(most);
@@ -30672,7 +30689,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 s.push_str("There is nothing yet.\n");
             }
             if more {
-                put!(s, "Shown: the newest {}. For all: lit history --show all", number(most));
+                put!(s, "Shown: the newest {}. For all, add --show all.", number(most));
             }
             Ok(with(&p, json!({ "runs": runs }), s))
         }
@@ -30761,23 +30778,26 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         words::whose(&whose(project))
     }
 
+    /// This text as one word for a shell, which takes spaces and signs for its own unless they stand between quotation marks.
+    fn one_word(s: &str) -> String {
+        match s {
+            s if s.chars().all(char::is_alphanumeric) => s.to_owned(),
+            s if s.contains(['"', '$', '`', '\\', '!']) => format!("'{}'", s.replace('\'', "'\\''")),
+            s => format!("\"{s}\""),
+        }
+    }
+
     /// The commands that bring back what was saved before.
     fn undo(before: &[(String, String)], project: &Option<Project>) -> String {
-        let place = project.as_ref().map(|p| format!(" for {}", p.name)).unwrap_or_default();
+        let plain = |s: &str| s.chars().all(|c| c.is_alphanumeric() || c == ' ');
+        let name = |p: &Project| if plain(&p.name) { p.name.clone() } else { one_word(&p.name) };
+        let place = project.as_ref().map(|p| format!(" for {}", name(p))).unwrap_or_default();
         // What another version of the program has saved cannot be set again with this one.
         let known = before.iter().filter(|b| Profile::default().set(&b.0, &b.1).is_ok());
         let (new, old): (Vec<_>, Vec<_>) = known.partition(|b| b.1.is_empty());
         let new: Vec<&str> = new.iter().map(|b| b.0.as_str()).collect();
         let mut all: Vec<String> = if new.is_empty() { Vec::new() } else { vec![format!("lit profile unset {}{place}", new.join(" "))] };
-        for (name, value) in old {
-            // The shell takes signs and spaces for its own, unless they stand between quotation marks.
-            let value = match value {
-                v if v.chars().all(char::is_alphanumeric) => v.clone(),
-                v if v.contains('"') => format!("'{}'", v.replace('\'', "'\\''")),
-                v => format!("\"{v}\""),
-            };
-            all.push(format!("lit profile set {name} {value}{place}"));
-        }
+        all.extend(old.iter().map(|(name, value)| format!("lit profile set {name} {}{place}", one_word(value))));
         if all.is_empty() { String::new() } else { format!("To undo: {}\n", all.join("\n    and: ")) }
     }
 

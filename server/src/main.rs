@@ -1702,7 +1702,8 @@ mod acts {
         }
         let within = a.project("within").await?.map(|p| p.id);
         let order = Order::parse(&a.text("order")).unwrap_or(usual.order);
-        let ask = Search { typed, sources, order, limit: a.count("most", usual.limit), within, into: into_id, strict: a.yes("strict"), ..usual };
+        let ask =
+            Search { typed, sources, order, limit: a.count("most", usual.limit), within, into: into_id, strict: a.yes("strict"), ..usual };
         let found = a.lib.search(&ask).await?;
         let to = To::Papers(vec![format!("run:{}", found.run.id)]);
         Ok(Outcome { say: words::found(&found), to, data: json!({ "search": found }), ..Default::default() })
