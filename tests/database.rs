@@ -153,7 +153,7 @@ fn everything_follows_a_paper_to_its_pubmed_number() {
         let before = db.horizon().await.unwrap().1;
 
         let file = pubmed_file(Date::new(2026, 5, 1), &[(77, title, &[6])], &[]);
-        db.load_pubmed("pubmed26n0001.xml.gz", file, "m", Keep::ALL, None).await.unwrap();
+        db.load_pubmed("pubmed26n0001.xml.gz", file, "m", Keep::ALL, None, false).await.unwrap();
 
         assert_eq!(
             db.find(&[Id::Local(old), doi("10.1000/p77"), Id::Pmid(77)]).await.unwrap(),
@@ -196,7 +196,7 @@ fn an_old_number_still_means_the_same_paper() {
         let all = vec![work(Source::Crossref, &[doi("10.1000/p77")], title), work(Source::PubMed, &[Id::Pmid(5)], "Another")];
         let old = db.put(all).await.unwrap().ids[0];
         let file = pubmed_file(Date::new(2026, 5, 1), &[(77, title, &[])], &[]);
-        db.load_pubmed("pubmed26n0001.xml.gz", file, "m", Keep::ALL, None).await.unwrap();
+        db.load_pubmed("pubmed26n0001.xml.gz", file, "m", Keep::ALL, None, false).await.unwrap();
         assert_eq!(db.moved([old, 5, 77]).await.unwrap(), [(old, 77)].into());
         assert_eq!(db.current(&[5, old, 77, 5]).await.unwrap(), [5, 77]);
 
@@ -204,7 +204,7 @@ fn an_old_number_still_means_the_same_paper() {
             db.add_project(&Project { name: "Secret plans".into(), private: true, reviewers: 1, ..Default::default() }).await.unwrap().id;
         assert_eq!(db.add_items(p, &[old, 77]).await.unwrap(), 1);
         assert_eq!(db.private_projects(&[old]).await.unwrap(), ["Secret plans"], "a paper of a private project never looks public");
-        assert_eq!(db.decide(p, &[old], Stage::Abstract, Verdict::Include, "", false).await.unwrap(), 1);
+        assert_eq!(db.decide(p, &[old], Stage::Abstract, Verdict::Include, "", false).await.unwrap().papers, 1);
         db.set_shown(&[old, 5]).await.unwrap();
         db.add_note(old, None, "read this").await.unwrap();
         db.tag(&[old, 5], "Key paper").await.unwrap();
@@ -278,7 +278,7 @@ fn pubmed_files_may_come_in_any_order() {
             db.put(vec![work(Source::Crossref, &[Id::Pmid(3)], "Three, as Crossref has it")]).await.unwrap();
             for i in order {
                 let (name, xml) = &files[i];
-                db.load_pubmed(name, xml.clone(), "md5", Keep::ALL, None).await.unwrap();
+                db.load_pubmed(name, xml.clone(), "md5", Keep::ALL, None, false).await.unwrap();
             }
             let title = async |id| db.get(&[id]).await.unwrap().first().map(|w| (w.title.clone(), w.deleted));
             assert_eq!(title(1).await.unwrap().0, "One, second state", "{order:?}");
@@ -295,6 +295,29 @@ fn pubmed_files_may_come_in_any_order() {
     }
 }
 
+/// After a program that reads more from the same file, or a load that kept less.
+#[test]
+#[ignore = "needs PostgreSQL"]
+fn a_file_can_be_read_again() {
+    with_database(async |s| {
+        let db = s.db("anna").await;
+        let file = |title: &str| pubmed_file(Date::new(2026, 3, 1), &[(1, title, &[7]), (2, title, &[]), (3, title, &[])], &[]);
+        let load = async |title: &str, again| {
+            db.load_pubmed("pubmed26n0001.xml.gz", file(title), "m", Keep::ALL, None, again).await.unwrap();
+            db.get(&[1, 2, 3]).await.unwrap().iter().map(|w| w.title.clone()).collect::<Vec<_>>()
+        };
+        load("First reading", false).await;
+        // One has been completed by another service, and one has been fetched since.
+        db.put(vec![Work { cited_by: Some(5), ..work(Source::Crossref, &[Id::Pmid(2)], "As Crossref has it") }]).await.unwrap();
+        db.put(vec![work(Source::PubMed, &[Id::Pmid(3)], "Fetched today")]).await.unwrap();
+        assert_eq!(load("Second reading", false).await, ["First reading", "First reading", "Fetched today"]);
+        assert_eq!(load("Second reading", true).await, ["Second reading", "Second reading", "Fetched today"]);
+        let w = db.get(&[2]).await.unwrap().remove(0);
+        assert!(w.sources.contains(&Source::Crossref) && w.cited_by == Some(5), "what the other service added stays: {w:?}");
+        assert_eq!(db.cited(&[1]).await.unwrap()[&1].iter().map(|l| l.id).collect::<Vec<_>>(), [7]);
+    });
+}
+
 #[test]
 #[ignore = "needs PostgreSQL"]
 fn several_files_at_once_and_a_broken_one() {
@@ -305,7 +328,7 @@ fn several_files_at_once_and_a_broken_one() {
             let (db, many) = (db.clone(), &many);
             async move {
                 let xml = pubmed_file(Date::new(2026, 5, n), many, &[]);
-                db.load_pubmed(&format!("pubmed26n{n:04}.xml.gz"), xml, "m", Keep::SLIM, None).await
+                db.load_pubmed(&format!("pubmed26n{n:04}.xml.gz"), xml, "m", Keep::SLIM, None, false).await
             }
         };
         for r in futures::future::join_all((1..=6).map(load)).await {
@@ -315,7 +338,7 @@ fn several_files_at_once_and_a_broken_one() {
 
         let whole = pubmed_file(Date::new(2026, 6, 1), &[(900, "Whole", &[]), (901, "Cut", &[])], &[]);
         let cut = whole[..whole.find("Cut").unwrap()].to_owned();
-        assert!(db.load_pubmed("pubmed26n0009.xml.gz", cut, "m", Keep::ALL, None).await.is_err());
+        assert!(db.load_pubmed("pubmed26n0009.xml.gz", cut, "m", Keep::ALL, None, false).await.is_err());
         assert!(db.get(&[900]).await.unwrap().is_empty(), "nothing of a broken file is kept");
         assert_eq!(db.files("").await.unwrap().len(), 6);
     });
@@ -329,7 +352,7 @@ fn only_what_a_search_asks_for_is_taken_from_a_file() {
         db.put(vec![work(Source::PubMed, &[Id::Pmid(2)], "Kidney, an old state")]).await.unwrap();
         let q = Query::parse("heart");
         let file = pubmed_file(Date::new(2027, 1, 1), &[(1, "Heart", &[]), (2, "Kidney, a new state", &[]), (3, "Liver", &[])], &[]);
-        let n = db.load_pubmed("pubmed27n0001.xml.gz", file, "m", Keep::ALL, Some(("heart", q.plan().0))).await.unwrap();
+        let n = db.load_pubmed("pubmed27n0001.xml.gz", file, "m", Keep::ALL, Some(("heart", q.plan().0)), false).await.unwrap();
         assert_eq!((n.records, n.kept), (3, 2));
         assert_eq!(
             db.get(&[1, 2, 3]).await.unwrap().iter().map(|w| w.title.as_str()).collect::<Vec<_>>(),
@@ -378,7 +401,7 @@ fn two_reviewers_judge_without_seeing_each_other() {
             if stage == Stage::Abstract { i.abstracts } else { i.full_text }
         };
         use {Stage::*, Verdict::*};
-        assert_eq!(anna.decide(p, &[1, 2, 3, 99], Abstract, Include, "", false).await.unwrap(), 3, "99 is not in the project");
+        assert_eq!(anna.decide(p, &[1, 2, 3, 99], Abstract, Include, "", false).await.unwrap().papers, 3, "99 is not in the project");
         assert_eq!(stands(1, Abstract).await, Waiting, "one of two has judged");
         let (seen, hidden) = bo.decisions(p, 1).await.unwrap();
         assert!(seen.is_empty() && hidden, "Bo is told that there is a judgement, not which");
@@ -410,6 +433,30 @@ fn two_reviewers_judge_without_seeing_each_other() {
         assert_eq!(f.reasons, [("no control group".to_owned(), 1)]);
         assert_eq!((f.abstracts["include"], f.abstracts["conflict"], f.abstracts["exclude"], f.abstracts["waiting"]), (1, 1, 1, 1));
         assert!(anna.decide(p, &[1], Abstract, Conflict, "", false).await.is_err());
+    });
+}
+
+#[test]
+#[ignore = "needs PostgreSQL"]
+fn the_numbers_of_the_flow_diagram_add_up() {
+    with_database(async |s| {
+        use {Stage::*, Verdict::*};
+        let db = s.db("anna").await;
+        db.put((1..=3).map(|i| work(Source::PubMed, &[Id::Pmid(i)], &format!("Paper {i}"))).collect()).await.unwrap();
+        let p = db.add_project(&Project { name: "Review".into(), reviewers: 1, ..Default::default() }).await.unwrap().id;
+        db.add_items(p, &[1, 2, 3]).await.unwrap();
+        db.decide(p, &[2], Abstract, Exclude, "", false).await.unwrap();
+        // Two full texts are judged at once: of one nobody has judged the abstract, the other was excluded by it.
+        let j = db.decide(p, &[1, 2], FullText, Include, "", false).await.unwrap();
+        assert_eq!((j.papers, j.passed, j.excluded), (2, 1, vec![2]));
+        let count = |m: &std::collections::BTreeMap<String, i64>| m.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ");
+        let f = db.flow(p).await.unwrap();
+        assert_eq!((count(&f.abstracts).as_str(), count(&f.full_text).as_str()), ("exclude 1, include 1, waiting 1", "include 1"));
+        // What was judged once is not judged again, and taking back the full text leaves the abstract alone.
+        assert_eq!(db.decide(p, &[1], FullText, Exclude, "no control group", false).await.unwrap().passed, 0);
+        db.decide(p, &[1], FullText, Waiting, "", false).await.unwrap();
+        let f = db.flow(p).await.unwrap();
+        assert_eq!((count(&f.abstracts).as_str(), count(&f.full_text).as_str()), ("exclude 1, include 1, waiting 1", "waiting 1"));
     });
 }
 

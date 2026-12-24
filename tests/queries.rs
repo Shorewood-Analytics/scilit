@@ -172,8 +172,8 @@ fn paper() -> Work {
         ids: Ids::from_iter([Id::Pmid(123456), Id::Doi("10.1000/abc".into())]),
         title: "Low-dose IL-2 in heart failure: a randomised trial of BRCA1 p.Arg158Cys carriers".into(),
         sections: vec![
-            Section { label: "BACKGROUND".into(), text: "Tumour necrosis factor α (TNF-α) was raised.".into() },
-            Section { label: "RESULTS".into(), text: "Quality of life improved in patients with rare disease. Data: GSE12345.".into() },
+            Section::new("BACKGROUND", "Tumour necrosis factor α (TNF-α) was raised."),
+            Section::new("RESULTS", "Quality of life improved in patients with rare disease. Data: GSE12345."),
         ],
         authors: vec![Author::person("Smith", "Jo Ann"), Author::person("van der Berg", "K"), Author::person("García-López", "María")],
         journal: Journal {
@@ -508,9 +508,9 @@ fn near_stays_inside_one_text() {
     let w = Work {
         title: "Kidney care".into(),
         sections: vec![
-            Section { label: "METHODS".into(), text: "Zebrafish were kept for one day.".into() },
-            Section { label: "RESULTS".into(), text: "They grew.".into() },
-            Section { label: "PLAIN LANGUAGE SUMMARY".into(), text: "Fish grow.".into() },
+            Section::new("METHODS", "Zebrafish were kept for one day."),
+            Section::new("RESULTS", "They grew."),
+            Section::new("PLAIN LANGUAGE SUMMARY", "Fish grow."),
         ],
         keywords: vec!["Kidney disease".into(), "Rationing".into()],
         ..Default::default()

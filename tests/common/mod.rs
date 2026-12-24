@@ -9,7 +9,7 @@
 use futures::FutureExt;
 use litgraph::db::Db;
 use litgraph::ids::{Id, Ids};
-use litgraph::model::{Author, Date, Journal, Section, Source, Work};
+use litgraph::model::{Author, Date, Journal, Section, Source, Work, flag};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -29,6 +29,39 @@ impl Scratch {
         tokio::spawn(connection);
         client.query_one(sql, &[]).await.unwrap().get(0)
     }
+    /// Whatever was done to a paper, the columns that are searched and counted must agree with its record.
+    async fn agrees(&self) {
+        let (client, connection) = tokio_postgres::connect(&self.url, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        if client.query_one("SELECT to_regclass('lit.work') IS NULL", &[]).await.unwrap().get(0) {
+            return;
+        }
+        let db = self.db("nobody").await;
+        let sql = "SELECT id, flags, sources, title, doi, pmcid, openalex, trial, title_hash, EXISTS (SELECT FROM lit.document d WHERE d.work_id = w.id)
+                   FROM lit.work w ORDER BY id";
+        let rows = client.query(sql, &[]).await.unwrap();
+        let ids: Vec<i32> = rows.iter().map(|r| r.get(0)).collect();
+        let works = db.get(&ids).await.unwrap();
+        assert_eq!(works.len(), ids.len());
+        for (r, w) in rows.iter().zip(&works) {
+            let full_text = if r.get(9) { flag::FULL_TEXT } else { 0 };
+            let bits = w.sources.iter().fold(0, |b, s| b | s.bit());
+            let found = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6), r.get(7), r.get(8));
+            let i = &w.ids;
+            let right = (
+                w.id.unwrap(),
+                w.flags() | full_text,
+                bits,
+                w.title.clone(),
+                i.doi.clone(),
+                i.pmcid.map(|n| n as i32),
+                i.openalex.map(|n| n as i64),
+                i.trial.clone(),
+                w.fingerprint(),
+            );
+            assert_eq!(found, right, "the columns of a paper do not agree with its record");
+        }
+    }
 }
 
 /// Runs a test with a new, empty database and drops it afterwards, also when the test fails.
@@ -40,7 +73,13 @@ pub fn with_database(test: impl AsyncFnOnce(&Scratch)) {
     let url = format!("{}/{name}{options}", base.rsplit_once('/').expect("the address ends in the name of a database").0);
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
         assert!(Db::create(&url).await.unwrap(), "{name} is there already");
-        let r = AssertUnwindSafe(test(&Scratch { url })).catch_unwind().await;
+        let s = Scratch { url };
+        let r = AssertUnwindSafe(async {
+            test(&s).await;
+            s.agrees().await;
+        })
+        .catch_unwind()
+        .await;
         let (client, connection) = tokio_postgres::connect(&server, tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
         client.batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)")).await.unwrap();
@@ -64,7 +103,7 @@ pub fn work(source: Source, ids: &[Id], title: &str) -> Work {
 }
 
 pub fn with_abstract(mut w: Work, text: &str) -> Work {
-    w.sections = vec![Section { label: String::new(), text: text.into() }];
+    w.sections = vec![Section::new("", text)];
     w
 }
 

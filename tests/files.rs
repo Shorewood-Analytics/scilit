@@ -7,7 +7,7 @@ fn paper() -> Work {
     Work {
         ids: Ids::from_iter([Id::Pmid(123456), Id::Doi("10.1000/abc_d".into()), Id::Pmcid(77)]),
         title: "Low-dose IL-2 & β-blockers in BRCA1 carriers: 50% less?".into(),
-        sections: vec![Section { label: String::new(), text: "Short abstract.".into() }],
+        sections: vec![Section::new("", "Short abstract.")],
         authors: vec![
             Author::person("Smith", "Jo Ann"),
             Author::person("van der Berg", "K"),

@@ -71,7 +71,7 @@ fn sentence(d: &mut Dice, n: usize) -> String {
 fn record(n: u32, d: &mut Dice) -> Work {
     let mut w = Work { ids: Ids::from_iter([Id::Pmid(n)]), title: sentence(d, 9), ..Default::default() };
     if d.roll(5) > 0 {
-        w.sections = (0..1 + d.roll(3)).map(|_| Section { label: String::new(), text: sentence(d, 25) }).collect();
+        w.sections = (0..1 + d.roll(3)).map(|_| Section::new("", sentence(d, 25))).collect();
     }
     if d.roll(3) == 0 {
         w.original_title = sentence(d, 5);

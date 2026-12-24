@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::common::{Scratch, pubmed_file, with_database, work};
+use crate::model::{Block, FullText};
 use crate::net::tests::{Answer1, Asked as Request, Seen, reply, server};
 
 async fn library(s: &Scratch, answer: impl Fn(&Request) -> Answer1 + Send + Sync + 'static) -> (Library, Seen) {
@@ -180,8 +181,59 @@ fn papers_that_turn_out_to_be_one_are_counted_once() {
 
     let mut r = vec![
         Relative { id: 3, shared: 2, ..Default::default() },
-        Relative { id: old, shared: 5, linked: true, similar: Some(4), ..Default::default() },
+        Relative { id: old, shared: 5, linked: 1, similar: Some(4), ..Default::default() },
     ];
     Relative::renumber(&mut r, &HashMap::from([(old, 3)]));
-    assert_eq!((r.len(), r[0].id, r[0].shared, r[0].linked, r[0].similar), (1, 3, 5, true, Some(4)));
+    assert_eq!((r.len(), r[0].id, r[0].shared, r[0].linked, r[0].similar), (1, 3, 5, 1, Some(4)));
+}
+
+#[test]
+#[ignore = "needs PostgreSQL"]
+fn a_file_without_an_identifier_is_found_by_its_title() {
+    with_database(async |s| {
+        let (lib, seen) = library(s, |r| {
+            let is = |s: &str| r.head.contains(s);
+            let item = |doi: &str, title: &str, family: &str| {
+                format!(
+                    r#"{{"DOI":"{doi}","title":["{title}"],"author":[{{"family":"{family}","given":"Jo"}}],"issued":{{"date-parts":[[2020]]}}}}"#
+                )
+            };
+            let list = |items: &[String]| reply(200, format!(r#"{{"message":{{"items":[{}]}}}}"#, items.join(",")));
+            let fish = item("10.1000/h1", "Editing of the beating heart in small fish", "Smith");
+            if is("query.bibliographic") && is("fish") {
+                list(&[item("10.1000/h2", "Editing of the beating heart", "Smith"), fish])
+            } else if is("query.bibliographic") && is("twice") {
+                let same = |doi: &str| item(doi, "Reading of a beating heart done twice over", "Smith");
+                list(&[same("10.1000/h3"), same("10.1000/h4")])
+            } else if is("query.bibliographic") {
+                list(&[item("10.1000/h5", "Walking of old hearts through the snow", "Jones")])
+            } else if is("api.crossref.org/works/10.1000/h1") {
+                reply(200, format!(r#"{{"message":{fish}}}"#))
+            } else if is("esearch.fcgi") {
+                reply(200, r#"{"esearchresult":{"count":"0","retmax":"0","idlist":[]}}"#)
+            } else if is("ebi.ac.uk/europepmc") {
+                reply(200, r#"{"hitCount":0,"resultList":{"result":[]}}"#)
+            } else {
+                reply(404, "")
+            }
+        })
+        .await;
+        let page = "Jo Smith and K Ng, Department of examples. Editing and so on.";
+        let paper = |title: &str| Paper {
+            work: Work { title: title.into(), ..Default::default() },
+            text: FullText { blocks: vec![Block { page: 1, text: page.into(), ..Default::default() }], ..Default::default() },
+        };
+        let (id, notes) = lib.whose(&paper("Editing of the beating heart in small fish."), "a.pdf", Some(&lib.net)).await.unwrap();
+        assert_eq!(lib.db.find(&[Id::Doi("10.1000/h1".into())]).await.unwrap(), [Some(id)], "the longer title is the one in the file");
+        assert!(notes[0].contains("By its title it is doi:10.1000/h1"), "{notes:?}");
+        // Two records that fit equally well are both named, and none is taken.
+        let (id, notes) = lib.whose(&paper("Reading of a beating heart done twice over"), "b.pdf", Some(&lib.net)).await.unwrap();
+        assert!(id >= FIRST_LOCAL_ID && lib.db.get(&[id]).await.unwrap()[0].ids.is_empty());
+        assert!(notes[0].contains("10.1000/h3") && notes[0].contains("10.1000/h4") && notes[0].contains("--as"), "{notes:?}");
+        // An author who is not on the page, and a title that says too little.
+        assert!(lib.by_title("Walking of old hearts through the snow", page, &lib.net).await.unwrap().is_empty());
+        let before = crate::net::hold(&seen).len();
+        assert!(lib.by_title("Editing the heart", page, &lib.net).await.unwrap().is_empty());
+        assert_eq!(crate::net::hold(&seen).len(), before, "nothing is sent for it");
+    });
 }

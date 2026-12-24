@@ -105,8 +105,13 @@ fn folds_greek_accents_and_dashes() {
 
 #[test]
 fn markup_goes_but_comparisons_stay() {
-    assert_eq!(text::strip_markup("CD4<sup>+</sup> T&nbsp;cells, <i>p</i> &lt; 0.05"), "CD4+ T cells, p < 0.05");
+    assert_eq!(text::strip_markup("CD4<sup>+</sup> T&nbsp;cells, <i>p</i> &lt; 0.05"), "CD4⁺ T cells, p < 0.05");
     assert_eq!(text::strip_markup("p < 0.05 and n > 3"), "p < 0.05 and n > 3");
+    // Escaped tags are tags, and what only looks like one stays.
+    assert_eq!(text::strip_markup("Role of &lt;i&gt;BRCA1&lt;/i&gt; &amp; p &lt; 0.05"), "Role of BRCA1 & p < 0.05");
+    assert_eq!(text::strip_markup("the rate <k> and &lt;alpha&gt; for <i>n</i> cells"), "the rate <k> and <alpha> for n cells");
+    assert_eq!(text::strip_markup("<p>One.</p><p>Two<br/>three<named-content content-type=\"x\">!"), "One. Two three!");
+    assert_eq!(text::strip_markup(&"<a".repeat(50_000)).len(), 100_000, "no tag, and no long wait");
 }
 
 fn finds(doc: &str, query: &str) -> bool {
@@ -134,6 +139,45 @@ fn hyphens_greek_letters_and_spacing_do_not_hide_a_match() {
             assert!(finds(doc, q), "\"{q}\" should find \"{doc}\"");
         }
     }
+}
+
+#[test]
+fn raised_parts_are_words_of_their_own_and_of_the_whole() {
+    for (doc, found, not) in [
+        (
+            "GABA(A) receptor subunits",
+            &["GABA", "GABAA", "GABA A receptor", "GABAA receptor", "GABA(A) receptor subunits"][..],
+            &["GABA receptor"][..],
+        ),
+        (
+            "BRAF(V600E)-mutant tumours",
+            &["BRAF", "V600E", "BRAF V600E", "BRAFV600E", "BRAFV600E-mutant", "BRAF V600E mutant tumours"],
+            &["BRAF mutant"],
+        ),
+        ("about 10⁵ cells or 10(6) more", &["10 5 cells", "10⁵ cells", "10 6"], &["105", "106"]),
+        ("H₂O₂ and H(2)O(2) levels", &["H2O2", "H2O2 levels", "H 2 O 2", "H₂O₂ and H2O2"], &["H2O levels"]),
+        ("vitamin B₁₂ deficiency", &["vitamin B12 deficiency", "B12", "vitamin B 12", "vitamin B(12) deficiency"], &["vitamin deficiency"]),
+        ("Aβ₄₂ in fluid", &["Aβ", "Abeta42", "Aβ42 in fluid"], &["Aβ in fluid"]),
+        ("(18)F-FDG PET", &["18F-FDG PET", "18F", "F-FDG", "FDG PET"], &["18 FDG"]),
+        ("Ca²⁺ channels", &["Ca2+ channels", "Ca2+", "Ca"], &["Ca channels"]),
+        ("effect(s) of rest", &["effect", "effects", "effects of rest"], &["effect of rest"]),
+        ("CD4(+) and CD8⁺ T cells", &["CD4+", "CD4", "CD8+ T cells", "CD8 T cells"], &["CD4 T cells"]),
+        ("the (+)-isomer (see text)", &["isomer", "see text", "the isomer"], &["thesee"]),
+        ("50 mg/m² daily", &["mg/m2", "mg/m2 daily", "m2"], &["mg daily"]),
+    ] {
+        for q in found {
+            assert!(finds(doc, q), "\"{q}\" should find \"{doc}\"");
+        }
+        for q in not {
+            assert!(!finds(doc, q), "\"{q}\" should not find \"{doc}\"");
+        }
+    }
+    // Words far from the raised part are not said twice.
+    let long = format!("start {} GABA(A) receptor", "word ".repeat(30));
+    let mut seen = Vec::new();
+    text::for_each_token(&long, |at, w| seen.push((at, w.to_owned())));
+    assert_eq!(seen.iter().filter(|(_, w)| w == "start").count(), 1);
+    assert_eq!(seen.iter().filter(|(_, w)| w == "gabaa").count(), 2, "{seen:?}");
 }
 
 #[test]
@@ -503,7 +547,7 @@ mod records {
     #[test]
     fn a_work_survives_json() {
         let mut a = w("Title", &[Id::Pmid(5), Id::Pmcid(6)], Source::PubMed);
-        a.sections.push(Section { label: "METHODS".into(), text: "x".into() });
+        a.sections.push(Section::new("METHODS", "x"));
         a.kind = Kind::RandomisedTrial;
         let j = serde_json::to_string(&a).unwrap();
         assert_eq!(serde_json::from_str::<Work>(&j).unwrap(), a);

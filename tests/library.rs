@@ -354,6 +354,9 @@ fn a_reinstated_paper_is_not_called_retracted() {
 
 struct Answer {
     code: i32,
+    /// The result alone, as another program would read it.
+    result: String,
+    /// The result and what was said beside it.
     text: String,
 }
 
@@ -379,7 +382,8 @@ fn lit_with(s: &Scratch, args: &[&str], input: &str) -> Answer {
         .unwrap();
     run.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     let out = run.wait_with_output().unwrap();
-    Answer { code: out.status.code().unwrap_or(-1), text: String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned() }
+    let words = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    Answer { code: out.status.code().unwrap_or(-1), result: words(&out.stdout), text: words(&[out.stdout, out.stderr].concat()) }
 }
 
 #[test]
@@ -428,9 +432,22 @@ fn the_commands_answer_in_words_and_with_the_right_code() {
         let a = lit_with(s, &["screen", "Heart editing"], "y\nn wrong species\n");
         assert_eq!(a.code, 0, "{}", a.text);
         assert_eq!(lib.db.flow(1).await.unwrap().abstracts["include"], 1);
+        // A judgement of the full text says how to take it back, and that it counts for the abstract too.
+        let a = lit(s, &["include", "11", "pmid:11", "in", "Heart editing", "--full-text"]);
+        assert_eq!(a.code, 2, "there is no number 11 in the list: {}", a.text);
+        let a = lit(s, &["untag", "1", "from", "nothing"]);
+        assert!(a.code == 2 && a.text.contains("lit tag"), "{}", a.text);
         // Everything can also be had as data.
         let a = lit(s, &["list", "Heart editing", "--json"]);
-        assert!(serde_json::from_str::<serde_json::Value>(&a.text).is_ok(), "{}", a.text);
+        let data: serde_json::Value = serde_json::from_str(&a.result).unwrap();
+        assert_eq!((&data["total"], data["papers"].as_array().unwrap().len()), (&serde_json::json!(2), 2));
+        // What a list leaves out is said, and how to see it.
+        assert!(
+            a.text.contains("Without the 1 paper that you excluded") && a.text.contains("lit list excluded:Heart editing"),
+            "{}",
+            a.text
+        );
+        assert_eq!(lit(s, &["list", "excluded:Heart editing", "--json"]).result.matches("\"nr\"").count(), 1);
         assert_eq!(sent(&lib).await, Vec::<String>::new());
         std::fs::remove_dir_all(&folder).unwrap();
     });

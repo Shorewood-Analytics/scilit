@@ -562,11 +562,15 @@ pub mod ids {
 /// stock tokenizer reads "IL-2" as "il" and minus two.
 pub mod text {
     use super::*;
+    use crate::model::Raised;
+    use std::borrow::Cow;
     use std::collections::BTreeMap;
     use unicode_normalization::char::{decompose_compatible, is_combining_mark};
 
     patterns! {
         TAG = r"</?[A-Za-z][^<>]*>";
+        // The same, escaped as if it were text: "&lt;i&gt;BRCA1&lt;/i&gt;".
+        ESCAPED_TAG = r"&lt;(/?[A-Za-z][^<>;]{0,300}?)&gt;";
         // Tags that only change the look of a word.
         FACE = r"</?(?:jats:)?(?:i|em|b|strong|italic|bold)(?:\s[^<>]*)?>";
         ENTITY = r"&(?:#(\d{1,7})|#[xX]([0-9A-Fa-f]{1,6})|([A-Za-z]{2,8}));";
@@ -680,68 +684,301 @@ pub mod text {
         })
     }
 
-    /// Superscript or subscript form of a short run such as "2+", or `None` when a character has no such form.
+    // Stand around raised or lowered letters while a text is being read, and again while it is cut into words. No service
+    // uses these characters, and no finished text holds them.
+    pub(crate) const UP: char = '\u{1c}';
+    pub(crate) const DOWN: char = '\u{1d}';
+    pub(crate) const END: char = '\u{1e}';
+
+    pub(crate) fn is_mark(c: char) -> bool {
+        matches!(c, UP..=END)
+    }
+
+    pub(crate) fn unmark(s: &mut String) {
+        if s.contains(is_mark) {
+            s.retain(|c| !is_mark(c));
+        }
+    }
+
+    /// Writes the end of a text, from `at` on, as raised or lowered, so that it is not taken for a part of the word before
+    /// it. Digits and signs have such forms: "Ca²⁺", "H₂O", "BRCA1²⁵,²⁷". Letters have none that can be read aloud; they
+    /// get marks, which [`settle`] turns into places. A raised "2.5" after a number becomes "10^2.5".
+    pub(crate) fn raise(s: &mut String, at: usize, sub: bool) {
+        let tail = s.split_off(at);
+        let run = tail.trim();
+        if run.is_empty() {
+            s.push_str(&tail);
+            return;
+        }
+        let lead = tail.len() - tail.trim_start().len();
+        s.push_str(&tail[..lead]);
+        if let Some(r) = raised(run, sub) {
+            s.push_str(&r);
+        } else if run.contains(char::is_alphanumeric) {
+            let mut c = run.chars();
+            let first = c.next().unwrap_or_default();
+            let number = first.is_ascii_digit() || matches!(first, '+' | '-' | '−' | '–') && c.next().is_some_and(char::is_alphanumeric);
+            if number && lead == 0 && s.ends_with(|c: char| c.is_ascii_digit()) {
+                s.push(if sub { '_' } else { '^' });
+                s.push_str(run);
+            } else {
+                s.push(if sub { DOWN } else { UP });
+                s.extend(run.chars().filter(|c| !is_mark(*c)));
+                s.push(END);
+            }
+        } else {
+            s.push_str(run);
+        }
+        s.push_str(&tail[lead + run.len()..]);
+    }
+
+    /// Raised or lowered form of digits and signs such as "2+", "1–3" and "−/−", or `None` when a character has no such
+    /// form.
     pub(crate) fn raised(s: &str, sub: bool) -> Option<String> {
-        const UP: &str = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻";
-        const DOWN: &str = "₀₁₂₃₄₅₆₇₈₉₊₋";
-        let table: Vec<char> = if sub { DOWN } else { UP }.chars().collect();
+        const UP: [char; 12] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹', '⁺', '⁻'];
+        const DOWN: [char; 12] = ['₀', '₁', '₂', '₃', '₄', '₅', '₆', '₇', '₈', '₉', '₊', '₋'];
+        let table = if sub { DOWN } else { UP };
+        let digits = s.bytes().any(|b| b.is_ascii_digit());
         let map = |c: char| match c {
             '0'..='9' => Some(table[c as usize - '0' as usize]),
             '+' => Some(table[10]),
             '-' | '−' | '–' => Some(table[11]),
+            ',' | ';' if digits => Some(c),
+            '/' if !digits => Some(c),
             _ => None,
         };
-        (!s.is_empty() && s.chars().count() <= 6).then(|| s.chars().map(map).collect()).flatten()
+        let any = digits || s.contains(['+', '-', '−', '–']);
+        (any && s.len() <= 60).then(|| s.chars().filter(|c| !c.is_whitespace()).map(map).collect()).flatten()
     }
 
-    /// Older PubMed records write CD4⁺ as "CD4(+)" and H₂O as "H(2)O". Takes those brackets away.
-    fn unwrap_raised(s: &str) -> std::borrow::Cow<'_, str> {
-        let inner = |i: usize| {
-            let rest = &s.as_bytes()[i + 1..];
-            let n = rest.iter().take(5).position(|b| *b == b')')?;
-            let attached = s[..i].chars().next_back().is_some_and(char::is_alphanumeric);
-            (attached && n > 0 && rest[..n].iter().all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'))).then_some(n)
-        };
-        let mut out = String::new();
-        let mut from = 0;
-        for (i, _) in s.match_indices('(') {
-            if let Some(n) = inner(i) {
-                out.push_str(&s[from..i]);
-                out.push_str(&s[i + 1..i + 1 + n]);
-                from = i + n + 2;
+    /// Takes the marks of [`raise`] out of a finished text and writes down where they stood.
+    pub(crate) fn settle(s: &mut String, places: &mut Vec<Raised>) {
+        if !s.contains(is_mark) {
+            return;
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut open = None;
+        places.clear();
+        for c in s.chars() {
+            match c {
+                UP | DOWN => open = Some((out.len() as u32, c == DOWN)),
+                END => {
+                    if let Some((start, lowered)) = open.take().filter(|o| (o.0 as usize) < out.len()) {
+                        places.push(Raised { start, end: out.len() as u32, lowered });
+                    }
+                }
+                c => out.push(c),
             }
         }
-        if from == 0 {
+        *s = out;
+    }
+
+    /// A finished text with something put before and after its raised and lowered letters.
+    fn around<'a>(s: &'a str, places: &[Raised], up: &str, down: &str, end: [&str; 2]) -> Cow<'a, str> {
+        if places.is_empty() {
             return s.into();
+        }
+        let mut out = String::with_capacity(s.len() + 16 * places.len());
+        let mut from = 0;
+        for r in places {
+            // Places that do not fit the text are passed over: the record may come from a file.
+            let (Some(before), Some(inner)) = (s.get(from..r.start as usize), s.get(r.start as usize..r.end as usize)) else { continue };
+            out.extend([before, if r.lowered { down } else { up }, inner, end[usize::from(r.lowered)]]);
+            from = r.end as usize;
         }
         out.push_str(&s[from..]);
         out.into()
     }
 
-    /// Removes HTML, JATS and MathML tags and decodes character references. "p < 0.05" is left alone.
-    pub fn strip_markup(s: &str) -> String {
-        let no_tags = if s.contains('<') { TAG.replace_all(s, "") } else { s.into() };
-        let plain = if no_tags.contains('&') {
-            ENTITY.replace_all(&no_tags, |c: &regex::Captures| {
-                let code = c
-                    .get(1)
-                    .and_then(|d| d.as_str().parse().ok())
-                    .or_else(|| c.get(2).and_then(|h| u32::from_str_radix(h.as_str(), 16).ok()));
-                let ch = match code {
-                    Some(n) => char::from_u32(n),
-                    None => entity(&c[3]),
-                };
-                ch.map_or_else(|| c[0].to_owned(), String::from)
-            })
-        } else {
-            no_tags
+    /// A finished text as the search reads it, with the marks back in place.
+    pub(crate) fn with_marks<'a>(s: &'a str, places: &[Raised]) -> Cow<'a, str> {
+        around(s, places, "\u{1c}", "\u{1d}", ["\u{1e}"; 2])
+    }
+
+    /// A finished text with raised and lowered letters in tags, "BRAF<sup>V600E</sup>", as reference managers write it.
+    /// Nothing else is escaped.
+    pub fn tagged<'a>(s: &'a str, places: &[Raised]) -> Cow<'a, str> {
+        around(s, places, "<sup>", "<sub>", ["</sup>", "</sub>"])
+    }
+
+    fn is_raised(c: char) -> bool {
+        matches!(c, '¹' | '²' | '³' | 'ʰ'..='ʸ' | '\u{1d2c}'..='\u{1d6a}' | '\u{2070}'..='\u{209c}')
+    }
+
+    /// Puts marks around raised digits and signs, and with `brackets` also in place of the brackets that stand for raised
+    /// letters in older records of PubMed: "CD4(+)", "H(2)O", "GABA(A)", "(18)F".
+    pub(crate) fn open_raised(s: &str, brackets: bool) -> Cow<'_, str> {
+        let some = (brackets && s.contains('(')) || (!s.is_ascii() && s.contains(is_raised));
+        if !some {
+            return s.into();
+        }
+        let mut out = String::with_capacity(s.len() + 16);
+        let (mut inside, mut prev, mut closes) = (None, ' ', 0);
+        for (i, c) in s.char_indices() {
+            let kind = is_raised(c).then_some(if c >= '\u{2080}' { DOWN } else { UP });
+            if kind != inside {
+                if inside.is_some() {
+                    out.push(END);
+                }
+                out.extend(kind);
+                inside = kind;
+            }
+            if kind.is_some() {
+                decompose_compatible(c, |d| out.push(d));
+            } else if brackets && c == '(' && closes <= i {
+                match short_bracket(prev, &s[i + 1..]) {
+                    Some(n) => {
+                        closes = i + 1 + n;
+                        out.push(UP);
+                    }
+                    None => out.push(c),
+                }
+            } else if c == ')' && closes == i && i > 0 {
+                out.push(END);
+            } else {
+                out.push(c);
+            }
+            prev = c;
+        }
+        if inside.is_some() {
+            out.push(END);
+        }
+        out.into()
+    }
+
+    /// Length of what stands in a bracket just opened, if it can be a raised or lowered part of the word it touches.
+    fn short_bracket(prev: char, rest: &str) -> Option<usize> {
+        let n = rest.bytes().take(9).position(|b| b == b')').filter(|n| *n > 0)?;
+        let inner = &rest[..n];
+        if !inner.chars().all(|c| c.is_alphanumeric() || matches!(c, '+' | '-' | '−' | '/' | '.')) {
+            return None;
+        }
+        let number = inner.trim_end_matches('m');
+        let isotope = || {
+            (1..=3).contains(&number.len())
+                && number.bytes().all(|b| b.is_ascii_digit())
+                && rest[n + 1..].starts_with(|c: char| c.is_ascii_uppercase())
         };
-        squeeze(&plain)
+        (prev.is_alphanumeric() || isotope()).then_some(n)
+    }
+
+    /// Takes the marks out again, except between two numbers: 10⁵ is not 105.
+    fn closed(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut mark = false;
+        for c in s.chars() {
+            if is_mark(c) {
+                mark = true;
+                continue;
+            }
+            if mark && c.is_ascii_digit() && out.ends_with(|b: char| b.is_ascii_digit()) {
+                out.push(UP);
+            }
+            mark = false;
+            out.push(c);
+        }
+        out
+    }
+
+    fn decoded(s: &str) -> Cow<'_, str> {
+        if !s.contains('&') {
+            return s.into();
+        }
+        ENTITY.replace_all(s, |c: &regex::Captures| {
+            let code =
+                c.get(1).and_then(|d| d.as_str().parse().ok()).or_else(|| c.get(2).and_then(|h| u32::from_str_radix(h.as_str(), 16).ok()));
+            let ch = match code {
+                Some(n) => char::from_u32(n),
+                None => entity(&c[3]),
+            };
+            ch.map_or_else(|| c[0].to_owned(), String::from)
+        })
+    }
+
+    /// Removes HTML, JATS and MathML tags and decodes character references. "p < 0.05" is left alone. Raised and lowered
+    /// digits stay what they are: "CD4⁺", "H₂O".
+    pub fn strip_markup(s: &str) -> String {
+        let mut out = read_markup(s);
+        unmark(&mut out);
+        out
+    }
+
+    /// Whether something in angle brackets is a tag. "the rate constant <k>" is not: nothing closes it.
+    fn is_tag(t: &str, closed: &[&str]) -> bool {
+        t.starts_with("</")
+            || t.ends_with("/>")
+            || t.contains(['=', ':'])
+            || matches!(tag_name(t).to_ascii_lowercase().as_str(), "br" | "p" | "hr" | "li" | "img")
+            || closed.contains(&tag_name(t))
+    }
+
+    fn tag_name(t: &str) -> &str {
+        let t = t.trim_matches(['<', '>', '/']);
+        t.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or_default()
+    }
+
+    /// [`strip_markup`] with marks where raised and lowered letters stand, for titles and abstracts.
+    pub(crate) fn read_markup(s: &str) -> String {
+        let s = if s.contains("&lt;/") { ESCAPED_TAG.replace_all(s, "<$1>") } else { s.into() };
+        let mut out = String::with_capacity(s.len());
+        let mut open: Vec<(bool, usize)> = Vec::new();
+        let mut from = 0;
+        let mut closed: Vec<&str> = Vec::new();
+        if s.contains("</") {
+            closed.extend(TAG.find_iter(&s).map(|t| t.as_str()).filter(|t| t.starts_with("</")).map(tag_name));
+            closed.sort_unstable();
+            closed.dedup();
+        }
+        let tags = s.contains('<').then(|| TAG.find_iter(&s)).into_iter().flatten();
+        for t in tags.filter(|t| is_tag(t.as_str(), &closed)) {
+            let text = &s[from..t.start()];
+            from = t.end();
+            let name = tag_name(t.as_str());
+            let name = name.rsplit(':').next().unwrap_or_default().to_ascii_lowercase();
+            let sub = matches!(name.as_str(), "sub" | "inf");
+            let ends = t.as_str().starts_with("</");
+            let raises = sub || matches!(name.as_str(), "sup" | "super");
+            // Crossref breaks lines around such tags: "CD4\n  <sup>+</sup>\n  T cells".
+            let broken = raises && !ends && text.trim_end().len() < text.len() && text[text.trim_end().len()..].contains('\n');
+            out.push_str(&decoded(if broken { text.trim_end() } else { text }));
+            if matches!(
+                name.as_str(),
+                "p" | "br" | "title" | "sec" | "div" | "li" | "list-item" | "tr" | "td" | "th" | "h1" | "h2" | "h3" | "h4"
+            ) {
+                out.push(' ');
+            }
+            if raises && !ends && !t.as_str().ends_with("/>") {
+                open.push((sub, out.len()));
+            } else if raises
+                && ends
+                && let Some((sub, at)) = open.pop()
+            {
+                raise(&mut out, at, sub);
+                let rest = &s[from..];
+                let next = rest.trim_start();
+                if rest[..rest.len() - next.len()].contains('\n') && next.starts_with(['-', '–', '/', ')', ']', ',', '.', ';', ':']) {
+                    from = s.len() - next.len();
+                }
+            }
+        }
+        out.push_str(&decoded(&s[from..]));
+        squeeze(&out)
+    }
+
+    /// Takes out tags that a publisher wrote into the text of an XML file as if they were words.
+    pub(crate) fn untagged(s: String) -> String {
+        if s.contains("</") && TAG.is_match(&s) { read_markup(&s.replace('&', "&amp;")) } else { s }
     }
 
     /// [`strip_markup`] for sources that escape text twice and lose the spaces around italic words:
-    /// "of&lt;i&gt;BRCA1&lt;/i&gt;variants" becomes "of BRCA1 variants", while "H&lt;sub&gt;2&lt;/sub&gt;O" stays "H2O".
+    /// "of&lt;i&gt;BRCA1&lt;/i&gt;variants" becomes "of BRCA1 variants", while "H&lt;sub&gt;2&lt;/sub&gt;O" becomes "H₂O".
     pub fn strip_tight_markup(s: &str) -> String {
+        let mut out = read_tight_markup(s);
+        unmark(&mut out);
+        out
+    }
+
+    pub(crate) fn read_tight_markup(s: &str) -> String {
         let s = if s.contains("&lt;") || s.contains("&amp;") {
             s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
         } else {
@@ -761,7 +998,7 @@ pub mod text {
             }
         }
         out.push_str(&s[from..]);
-        strip_markup(&out)
+        read_markup(&out)
     }
 
     /// Collapses runs of white space.
@@ -825,6 +1062,8 @@ pub mod text {
         plus: bool,
         /// A possessive "s" that belongs to the part before it.
         possessive: bool,
+        /// Only the start or the end of raised or lowered letters stands between this part and the one before it.
+        joined: bool,
     }
 
     /// Splits one folded chunk at its punctuation, keeping decimal numbers whole.
@@ -836,7 +1075,9 @@ pub mod text {
         let mut prev_sep = ' ';
         let close = |s: usize, e: usize, plus: bool, sep: char, parts: &mut Vec<Part>| {
             let possessive = sep == '\'' && &f[s..e] == "s" && !parts.is_empty();
-            parts.push(Part { start: s, end: e, plus, possessive });
+            // Two numbers never make one: 10⁵ is not 105.
+            let joined = parts.last().is_some_and(|p| p.end < s && f[p.end..s].chars().all(is_mark) && !(digit(p.end - 1) && digit(s)));
+            parts.push(Part { start: s, end: e, plus, possessive, joined });
         };
         for (i, c) in f.char_indices() {
             let number_mark =
@@ -852,7 +1093,7 @@ pub mod text {
                 start.get_or_insert(i);
             } else {
                 if let Some(s) = start.take() {
-                    close(s, i, c == '+', prev_sep, parts);
+                    close(s, i, f[i..].trim_start_matches(is_mark).starts_with('+'), prev_sep, parts);
                     prev_sep = c;
                 } else if c != '-' || prev_sep == ' ' {
                     prev_sep = c;
@@ -869,7 +1110,11 @@ pub mod text {
         if parts.iter().filter(|p| !p.possessive).count() < 2 {
             return None;
         }
-        let simple = parts.windows(2).all(|w| f[w[0].end..w[1].start].chars().all(|c| matches!(c, '-' | '\'' | '.')));
+        let simple = parts.windows(2).all(|w| {
+            w[1].joined
+                || f[w[0].end..w[1].start].contains(['-', '\'', '.'])
+                    && f[w[0].end..w[1].start].chars().all(|c| matches!(c, '-' | '\'' | '.') || is_mark(c))
+        });
         let j: String = parts.iter().map(|p| &f[p.start..p.end]).collect();
         (simple && j.len() <= 40).then_some(j)
     }
@@ -894,28 +1139,72 @@ pub mod text {
     /// "IL-2", "IL2" and "IL 2" all find it. An all-capital word also gives a case-kept token such as `^WAS`, which
     /// lets a gene search tell the *WAS* gene from the word "was".
     ///
+    /// Raised or lowered letters are a word of their own and also part of the word they stand at, as in PubMed: a record
+    /// with "GABA(A) receptor" or a lowered A has `gaba` and `gabaa` at one position, `a` at the next and `receptor` after
+    /// it. The words around are given once more, far behind, with the joined form only, so that "GABAA receptor" is
+    /// found as well.
+    ///
     /// Texts separated by [`BREAK`] stand far apart, so that neither a phrase nor "near" reaches across.
     pub fn for_each_token(text: &str, mut emit: impl FnMut(u32, &str)) -> u32 {
+        each_token(text, true, &mut emit)
+    }
+
+    /// The same without saying any word twice, for counting.
+    pub(crate) fn for_each_word(text: &str, mut emit: impl FnMut(u32, &str)) {
+        each_token(text, false, &mut emit);
+    }
+
+    fn each_token(text: &str, again: bool, emit: &mut impl FnMut(u32, &str)) -> u32 {
         let mut pos = 0;
         for (i, part) in text.split(BREAK).enumerate() {
             if i > 0 {
                 pos += GAP;
             }
-            pos = tokens_from(part, pos, &mut emit);
+            let part = open_raised(part, true);
+            let mut split = Vec::new();
+            pos = tokens_from(&part, pos, &mut split, emit);
+            for (from, to) in if again { near_these(&part, &split) } else { Vec::new() } {
+                pos = tokens_from(&closed(&part[from..to]), pos + GAP, &mut Vec::new(), emit);
+            }
         }
         pos
     }
 
-    fn tokens_from(text: &str, mut pos: u32, emit: &mut impl FnMut(u32, &str)) -> u32 {
+    /// The parts of a text that stand within a few words of the given chunks, as bytes from and to.
+    fn near_these(text: &str, chunks: &[usize]) -> Vec<(usize, usize)> {
+        const WORDS: usize = 6;
+        if chunks.is_empty() {
+            return Vec::new();
+        }
+        let all: Vec<(usize, usize)> = chunks_of(text).map(|(at, c)| (at, at + c.len())).collect();
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for &c in chunks {
+            let (from, to) = (all[c.saturating_sub(WORDS)].0, all[(c + WORDS).min(all.len() - 1)].1);
+            match out.last_mut() {
+                Some(l) if from <= l.1 => l.1 = to,
+                _ => out.push((from, to)),
+            }
+        }
+        out
+    }
+
+    /// The pieces of a text between white space and brackets, and where each begins.
+    fn chunks_of(text: &str) -> impl Iterator<Item = (usize, &str)> {
+        let mut at = 0;
+        text.split_inclusive(is_break).filter_map(move |c| {
+            let start = at;
+            at += c.len();
+            let raw = trim_chunk(c);
+            (!raw.is_empty()).then(|| (start + (c.len() - c.trim_start_matches(|c: char| !c.is_alphanumeric()).len()), raw))
+        })
+    }
+
+    /// `split` gets the number of every chunk whose joined form a search could not find next to its neighbours.
+    fn tokens_from(text: &str, mut pos: u32, split: &mut Vec<usize>, emit: &mut impl FnMut(u32, &str)) -> u32 {
         let shouting = mostly_upper(text);
         let (mut f, mut parts) = (String::new(), Vec::new());
         let mut buf = String::new();
-        let text = unwrap_raised(text);
-        for raw in text.split(is_break) {
-            let raw = trim_chunk(raw);
-            if raw.is_empty() {
-                continue;
-            }
+        for (nr, (_, raw)) in chunks_of(text).enumerate() {
             fold_into(raw, &mut f);
             let plain = f.bytes().all(|b| b.is_ascii_alphanumeric());
             if plain {
@@ -973,14 +1262,57 @@ pub mod text {
                 }
                 pos += 1;
             }
-            if let Some(j) = joined(&f, &parts) {
+            for (at, group) in groups(&parts) {
+                buf.clear();
+                group.iter().for_each(|p| buf.push_str(&f[p.start..p.end]));
+                if buf.len() > MAX_TOKEN {
+                    continue;
+                }
+                emit(first + at, &buf);
+                if group[group.len() - 1].plus {
+                    buf.push('+');
+                    emit(first + at, &buf);
+                }
+                if !shouting && raw.is_ascii() {
+                    buf.clear();
+                    buf.push('^');
+                    group.iter().for_each(|p| buf.push_str(&raw[p.start..p.end]));
+                    if (3..=9).contains(&buf.len()) && buf[1..].bytes().all(|b| b.is_ascii_uppercase()) {
+                        emit(first + at, &buf);
+                    }
+                }
+                // "CO2" is taken apart in the search itself, see `phrase_forms`.
+                let easy = group.len() == 2
+                    && f[group[0].start..group[0].end].bytes().all(|b| b.is_ascii_alphabetic())
+                    && f.as_bytes()[group[1].start].is_ascii_digit();
+                if !easy && split.last() != Some(&nr) {
+                    split.push(nr);
+                }
+            }
+            // A chunk that is one group has been given above.
+            if let Some(j) = joined(&f, &parts).filter(|_| parts.iter().skip(1).any(|p| !p.joined)) {
                 emit(first, &j);
             }
             if whole(&f) {
+                unmark(&mut f);
                 emit(first, &f);
             }
         }
         pos
+    }
+
+    /// Parts that only raised or lowered letters hold apart, with the position of the first in the chunk.
+    fn groups(parts: &[Part]) -> impl Iterator<Item = (u32, &[Part])> {
+        let (mut i, mut at) = (0, 0);
+        std::iter::from_fn(move || {
+            let from = (i, at);
+            let n = 1 + parts.get(i + 1..)?.iter().take_while(|p| p.joined).count();
+            let group = parts.get(i..i + n)?;
+            i += n;
+            at += group.iter().filter(|p| !p.possessive).count() as u32;
+            Some((from.1, group))
+        })
+        .filter(|(_, g)| g.len() > 1)
     }
 
     /// One word of a phrase being looked for.
@@ -997,7 +1329,7 @@ pub mod text {
     pub fn phrase_forms(phrase: &str) -> Vec<Vec<Piece>> {
         let mut forms: Vec<Vec<Piece>> = vec![Vec::new()];
         let mut parts = Vec::new();
-        let phrase = unwrap_raised(phrase);
+        let phrase = open_raised(phrase, true);
         for raw in phrase.split(is_break) {
             let prefix = raw.trim_end_matches([',', '.', ':']).ends_with('*');
             let raw = trim_chunk(raw);
@@ -1031,6 +1363,16 @@ pub mod text {
                 // "IL2" also finds "IL-2" and "IL 2".
                 let split: Vec<String> = words.iter().flat_map(|w| split_letters_digits(w)).collect();
                 options.push(words.clone());
+                if possessive.is_none() && parts.iter().any(|p| p.joined) {
+                    let mut whole: Vec<String> = Vec::new();
+                    for (p, w) in parts.iter().zip(&words) {
+                        match whole.last_mut() {
+                            Some(l) if p.joined => l.push_str(w),
+                            _ => whole.push(w.clone()),
+                        }
+                    }
+                    options.push(whole);
+                }
                 options.extend(possessive);
                 options.extend(joined(&f, &parts).map(|j| vec![j]));
                 if split.len() != words.len() {
@@ -1357,7 +1699,9 @@ pub mod text {
         let t = strip_markup(title);
         let t = STATUS_PREFIX.replace(&t, "");
         let t = TRANSLATION_NOTE.replace(&t, "");
-        let f = fold(&t);
+        // "GABA(A)" and a lowered A are one word here, because some sources leave the difference out.
+        let mut f = fold(&open_raised(&t, true));
+        unmark(&mut f);
         let mut out = String::with_capacity(f.len());
         for w in f.replace('\'', "").split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
             if !out.is_empty() {
@@ -2384,9 +2728,27 @@ pub mod model {
         #[serde(skip_serializing_if = "String::is_empty")]
         pub label: String,
         pub text: String,
+        /// Letters of the text that are printed raised or lowered.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub raised: Vec<Raised>,
+    }
+
+    /// Letters that are printed raised or lowered, such as the end of "CD45hi" or "GABAA". The text holds them as plain
+    /// letters; a search still finds CD45 and GABA. Raised digits and signs are part of the text itself: "Ca²⁺", "H₂O".
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct Raised {
+        /// Bytes of the text from and to.
+        pub start: u32,
+        pub end: u32,
+        #[serde(skip_serializing_if = "is_false")]
+        pub lowered: bool,
     }
 
     impl Section {
+        pub fn new(label: impl Into<String>, text: impl Into<String>) -> Section {
+            Section { label: label.into(), text: text.into(), raised: Vec::new() }
+        }
         pub(crate) const PLAIN: &str = "PLAIN LANGUAGE SUMMARY";
         pub(crate) const FOREIGN: &str = "ABSTRACT IN ";
         /// True where a second abstract starts.
@@ -2683,6 +3045,9 @@ pub mod model {
         pub id: Option<i32>,
         pub ids: Ids,
         pub title: String,
+        /// Letters of the title that are printed raised or lowered.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub title_raised: Vec<Raised>,
         /// Title in the original language.
         #[serde(skip_serializing_if = "String::is_empty")]
         pub original_title: String,
@@ -2781,9 +3146,19 @@ pub mod model {
                 }
                 out.push_str(&s.label);
                 out.push(' ');
-                out.push_str(&s.text);
+                out.push_str(&text::with_marks(&s.text, &s.raised));
             }
             out
+        }
+        /// Writes down where raised and lowered letters stand, once a reader has the title and the abstract complete.
+        pub(crate) fn settled(mut self) -> Work {
+            text::settle(&mut self.title, &mut self.title_raised);
+            text::unmark(&mut self.original_title);
+            for s in &mut self.sections {
+                text::unmark(&mut s.label);
+                text::settle(&mut s.text, &mut s.raised);
+            }
+            self
         }
         pub fn has_abstract(&self) -> bool {
             self.sections.iter().any(|s| !s.text.is_empty())
@@ -2892,6 +3267,9 @@ pub mod model {
                 if a.is_empty() {
                     *a = b;
                 }
+            }
+            if self.title.is_empty() {
+                self.title_raised = other.title_raised;
             }
             text(&mut self.title, other.title);
             text(&mut self.original_title, other.original_title);
@@ -5697,7 +6075,7 @@ pub mod query {
                 out
             }
             match self {
-                Text::Title => w.title.clone(),
+                Text::Title => text::with_marks(&w.title, &w.title_raised).into_owned(),
                 Text::Original => w.original_title.clone(),
                 Text::Abstract => w.abstract_index(),
                 Text::Keywords => apart(w.keywords.iter().map(String::as_str)),
@@ -5838,8 +6216,13 @@ pub mod query {
         if let Some((first, _)) = w.pages.split_once('-') {
             k.insert(format!("p:{}", fold(first.trim())));
         }
-        let mut named: Vec<String> = bio::terms(&w.title);
-        for s in w.sections.iter().map(|s| &s.text).chain(&w.keywords).chain(&w.accessions) {
+        // The variant in "BRAF" with a raised "V600E" is a word of its own.
+        let apart = |s: &str, raised: &[crate::model::Raised]| text::with_marks(s, raised).replace(text::is_mark, " ");
+        let mut named: Vec<String> = bio::terms(&apart(&w.title, &w.title_raised));
+        for s in &w.sections {
+            named.extend(bio::terms(&apart(&s.text, &s.raised)));
+        }
+        for s in w.keywords.iter().chain(&w.accessions) {
             named.extend(bio::terms(s));
         }
         named.extend(w.keywords.iter().chain(&w.accessions).map(|s| s.to_lowercase()));
@@ -7544,8 +7927,11 @@ pub mod export {
 
     fn tex(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
-        for c in s.chars() {
+        for c in text::open_raised(s, false).chars() {
             match c {
+                text::UP => out.push_str("\\textsuperscript{"),
+                text::DOWN => out.push_str("\\textsubscript{"),
+                text::END => out.push('}'),
                 '&' | '%' | '$' | '#' | '_' => {
                     out.push('\\');
                     out.push(c);
@@ -7562,7 +7948,13 @@ pub mod export {
 
     /// Braces keep "BRCA1" and "IL-2" from being lower-cased by a bibliography style.
     fn tex_title(s: &str) -> String {
-        s.split(' ')
+        // A space among raised letters does not end the word.
+        let mut inside = false;
+        let space = |c: char| {
+            inside = if text::is_mark(c) { c != text::END } else { inside };
+            c == ' ' && !inside
+        };
+        s.split(space)
             .map(|w| {
                 let caps = w.chars().skip(1).any(char::is_uppercase)
                     || (w.chars().count() > 1 && w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_uppercase));
@@ -7597,7 +7989,7 @@ pub mod export {
         let names: Vec<String> =
             w.authors.iter().map(|a| if a.group { format!("{{{}}}", tex(&a.family)) } else { tex(&full_name(a)) }).collect();
         put("author", names.join(" and "));
-        put("title", tex_title(&w.title));
+        put("title", tex_title(&text::with_marks(&w.title, &w.title_raised)));
         put(venue, tex(&w.journal.title));
         put("year", w.year().map(|y| y.to_string()).unwrap_or_default());
         put("month", if w.date.month > 0 { w.date.month.to_string() } else { String::new() });
@@ -7628,7 +8020,7 @@ pub mod export {
             Kind::Preprint | Kind::TrialRecord | Kind::Other => "article",
             _ => "article-journal",
         };
-        let mut o = json!({ "id": w.ids.best().map(|i| i.to_string()).unwrap_or_else(|| text::title_key(&w.title)), "type": kind, "title": w.title });
+        let mut o = json!({ "id": w.ids.best().map(|i| i.to_string()).unwrap_or_else(|| text::title_key(&w.title)), "type": kind, "title": text::tagged(&w.title, &w.title_raised) });
         let mut put = |k: &str, v: String| {
             if !v.is_empty() {
                 o[k] = Value::String(v);
@@ -7806,7 +8198,7 @@ pub mod export {
         let first = |tags: &[&str]| {
             tags.iter().find_map(|t| f.iter().find(|(k, v)| k == t && !v.is_empty())).map(|(_, v)| v.clone()).unwrap_or_default()
         };
-        w.title = text::strip_markup(&first(&["TI", "T1", "CT", "BT"]));
+        w.title = text::read_markup(&first(&["TI", "T1", "CT", "BT"]));
         w.journal.title = first(&["T2", "JF", "JO", "JA", "J2"]);
         w.journal.abbrev = first(&["J2", "JA", "JO"]);
         w.volume = first(&["VL"]);
@@ -7834,9 +8226,7 @@ pub mod export {
                 "KW" => w.keywords.extend(v.split(';').map(|k| k.trim().to_owned()).filter(|k| !k.is_empty())),
                 "SN" => w.journal.issn.extend(v.split([' ', ',', ';']).filter_map(clean_issn)),
                 "LA" if !v.is_empty() => w.languages.push(query::language_code(v)),
-                "AB" | "N2" if w.sections.is_empty() && !v.is_empty() => {
-                    w.sections.push(Section { label: String::new(), text: text::strip_markup(v) })
-                }
+                "AB" | "N2" if w.sections.is_empty() && !v.is_empty() => w.sections.push(Section::new("", text::read_markup(v))),
                 "DO" | "UR" | "L3" | "M3" | "C2" => {
                     Id::parse(v).into_iter().filter(|i| !matches!(i, Id::Pmid(_))).for_each(|i| set_id(&mut w, i))
                 }
@@ -7856,7 +8246,7 @@ pub mod export {
         if first(&["UR"]).contains("pubmed.ncbi") {
             Id::parse(&first(&["UR"])).into_iter().for_each(|i| set_id(&mut w, i));
         }
-        w
+        w.settled()
     }
 
     fn set_id(w: &mut Work, id: Id) {
@@ -7930,7 +8320,7 @@ pub mod export {
                         a.affiliations.push(v.clone());
                     }
                 }
-                "AB" => w.sections.push(Section { label: String::new(), text: v.clone() }),
+                "AB" => w.sections.push(Section::new("", v.clone())),
                 "PT" => w.types.push(v.clone()),
                 "LA" => w.languages.push(v.clone()),
                 "OT" => w.keywords.push(v.trim_start_matches('*').to_owned()),
@@ -8009,7 +8399,7 @@ pub mod export {
             _ => String::new(),
         };
         let mut w = Work {
-            title: text::strip_markup(&s("title")),
+            title: text::read_markup(&s("title")),
             volume: s("volume"),
             issue: s("issue"),
             pages: s("page").replace('–', "-"),
@@ -8039,7 +8429,7 @@ pub mod export {
             w.date = v["issued"]["raw"].as_str().and_then(Date::parse).unwrap_or_default();
         }
         if !s("abstract").is_empty() {
-            w.sections.push(Section { label: String::new(), text: text::strip_markup(&s("abstract")) });
+            w.sections.push(Section::new("", text::read_markup(&s("abstract"))));
         }
         w.languages.extend(Some(s("language")).filter(|l| !l.is_empty()).map(|l| query::language_code(l.split('-').next().unwrap_or(&l))));
         w.kind = match s("type").as_str() {
@@ -8051,7 +8441,7 @@ pub mod export {
             "article" if s("genre").eq_ignore_ascii_case("preprint") => Kind::Preprint,
             _ => Kind::Article,
         };
-        w
+        w.settled()
     }
 
     // ---- reading BibTeX ------------------------------------------------------------------------------
@@ -8179,10 +8569,15 @@ pub mod export {
     }
 
     fn from_bibtex(kind: &str, f: &HashMap<String, String>) -> Work {
-        let s = |k: &str| f.get(k).map(|v| untex(v)).unwrap_or_default();
+        let marked = |k: &str| f.get(k).map(|v| untex(v, 0)).unwrap_or_default();
+        let s = |k: &str| {
+            let mut v = marked(k);
+            text::unmark(&mut v);
+            v
+        };
         let any = |keys: &[&str]| keys.iter().map(|k| s(k)).find(|v| !v.is_empty()).unwrap_or_default();
         let mut w = Work {
-            title: s("title"),
+            title: marked("title"),
             volume: s("volume"),
             issue: any(&["number", "issue"]),
             pages: s("pages").replace(['–', '—'], "-").replace("--", "-"),
@@ -8196,7 +8591,11 @@ pub mod export {
         });
         for a in f.get("author").map(|a| text::squeeze(a)).unwrap_or_default().split(" and ").filter(|a| !a.trim().is_empty()) {
             let a = a.trim();
-            w.authors.push(if a.starts_with('{') && a.ends_with('}') { Author::organisation(&untex(a)) } else { read_author(&untex(a)) });
+            w.authors.push(if a.starts_with('{') && a.ends_with('}') {
+                Author::organisation(&untex(a, 0))
+            } else {
+                read_author(&untex(a, 0))
+            });
         }
         for (k, prefix) in [("doi", ""), ("pmid", "pmid:"), ("pmcid", ""), ("eprint", "arxiv:"), ("url", "")] {
             let v = s(k);
@@ -8208,7 +8607,7 @@ pub mod export {
             }
         }
         if !s("abstract").is_empty() {
-            w.sections.push(Section { label: String::new(), text: s("abstract") });
+            w.sections.push(Section::new("", marked("abstract")));
         }
         w.keywords = s("keywords").split([',', ';']).map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()).collect();
         w.kind = match kind {
@@ -8219,18 +8618,57 @@ pub mod export {
             "dataset" => Kind::Dataset,
             _ => Kind::Article,
         };
-        w
+        w.settled()
     }
 
-    /// Turns LaTeX accents, symbols and braces into plain characters.
-    fn untex(s: &str) -> String {
+    /// The argument of a LaTeX command that begins at `i`, in braces or one character long, and the place behind it.
+    fn argument(c: &[char], i: usize) -> (String, usize) {
+        let word = |from: usize| c[from.min(c.len())..].iter().take_while(|x| x.is_ascii_alphabetic()).count();
+        let end = match c.get(i) {
+            Some('{') => {
+                let (mut depth, mut j) = (0, i);
+                while j < c.len() {
+                    match c[j] {
+                        '\\' => j += 1,
+                        '{' => depth += 1,
+                        '}' if depth == 1 => break,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                j + 1
+            }
+            Some('\\') => i + 1 + word(i + 1).max(1),
+            _ => i + 1,
+        };
+        let end = end.min(c.len());
+        (c[i.min(end)..end].iter().collect(), end)
+    }
+
+    /// Turns LaTeX accents, symbols and braces into plain characters, and marks raised and lowered letters.
+    fn untex(s: &str, depth: u8) -> String {
         use unicode_normalization::UnicodeNormalization;
         let c: Vec<char> = s.chars().collect();
         let mut out = String::new();
         let mut i = 0;
+        let mut formula = false;
+        let shift = |i: usize, sub: bool, out: &mut String| {
+            let (inner, next) = argument(&c, i);
+            let at = out.len();
+            // A file with thousands of nested braces must not use up the stack.
+            out.push_str(&if depth < 5 { untex(&inner, depth + 1) } else { inner.replace(['{', '}', '\\', '$'], "") });
+            text::raise(out, at, sub);
+            next
+        };
         while i < c.len() {
             match c[i] {
-                '{' | '}' | '$' => i += 1,
+                '$' => {
+                    formula = !formula;
+                    i += 1;
+                }
+                '^' | '_' if formula => i = shift(i + 1, c[i] == '_', &mut out),
+                '{' | '}' => i += 1,
                 '~' => {
                     out.push(' ');
                     i += 1;
@@ -8275,7 +8713,12 @@ pub mod export {
                         continue;
                     }
                     i += word.len();
+                    if matches!(word.as_str(), "textsuperscript" | "textsubscript") {
+                        i = shift(i, word == "textsubscript", &mut out);
+                        continue;
+                    }
                     let sym = match word.as_str() {
+                        "circ" | "degree" | "textdegree" => "°",
                         "ss" => "ß",
                         "o" => "ø",
                         "O" => "Ø",
@@ -8349,6 +8792,8 @@ pub mod xml {
     patterns! {
         // " [1-3,5]" as written into the running text for superscript citations.
         CITED_NUMBERS = r"\s?\[\d[\d\s,;–—−\-]*\]";
+        // "2003a", cited as a number would be.
+        CITED_YEAR = r"^(1[6-9]|20)\d\d[a-z]?$";
     }
 
     /// What to keep from each record. Leaving out the bulky parts makes a large load smaller and quicker.
@@ -8433,6 +8878,13 @@ pub mod xml {
 
         /// All text inside the element just opened, without its tags.
         fn text(&mut self) -> Result<String> {
+            let mut s = self.marked()?;
+            text::unmark(&mut s);
+            Ok(s)
+        }
+
+        /// The same with marks where raised and lowered letters stand, for titles and abstracts.
+        fn marked(&mut self) -> Result<String> {
             let mut out = String::new();
             let mut open: Vec<(bool, bool, usize)> = Vec::new();
             loop {
@@ -8461,12 +8913,7 @@ pub mod xml {
                     }
                     Event::End(_) => match open.pop() {
                         None => break,
-                        Some((sup, sub, at)) if sup || sub => {
-                            if let Some(r) = text::raised(&out[at..], sub) {
-                                out.truncate(at);
-                                out.push_str(&r);
-                            }
-                        }
+                        Some((sup, sub, at)) if sup || sub => text::raise(&mut out, at, sub),
                         Some(_) => {}
                     },
                     Event::Eof => return Err(self.broken("the file stops in the middle of a record")),
@@ -8477,7 +8924,7 @@ pub mod xml {
             let odd_space =
                 if out.is_ascii() { out.contains(['\n', '\t', '\r']) } else { out.chars().any(|c| c != ' ' && c.is_whitespace()) };
             let clean = !odd_space && !out.contains("  ") && !out.starts_with(' ') && !out.ends_with(' ');
-            Ok(if clean { out } else { text::squeeze(&out) })
+            Ok(text::untagged(if clean { out } else { text::squeeze(&out) }))
         }
 
         /// Year, Month and Day children, or a free-text MedlineDate.
@@ -8552,7 +8999,7 @@ pub mod xml {
         if matches!(text::fold(&w.title).as_str(), "" | "not available" | "in process citation") && !w.original_title.is_empty() {
             w.title = std::mem::take(&mut w.original_title);
         }
-        Ok(w)
+        Ok(w.settled())
     }
 
     fn citation(c: &mut Cursor<'_>, w: &mut Work, keep: Keep) -> Result<()> {
@@ -8625,10 +9072,10 @@ pub mod xml {
                     let s = abstract_sections(c)?;
                     let whole = || s.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
                     if kind == "plain-language-summary" {
-                        w.sections.push(Section { label: Section::PLAIN.into(), text: whole() });
+                        w.sections.push(Section::new(Section::PLAIN, whole()));
                     } else if !english {
                         let language = crate::query::language_name(&language).to_uppercase();
-                        w.sections.push(Section { label: format!("{}{language}", Section::FOREIGN), text: whole() });
+                        w.sections.push(Section::new(format!("{}{language}", Section::FOREIGN), whole()));
                     } else if w.sections.is_empty() {
                         w.sections = s;
                     }
@@ -8707,7 +9154,7 @@ pub mod xml {
                     }
                     Ok(true)
                 })?,
-                "ArticleTitle" => w.title = title(c.text()?),
+                "ArticleTitle" => w.title = title(c.marked()?),
                 "VernacularTitle" => w.original_title = c.text()?,
                 "Pagination" => c.children(|c, e| {
                     if e.name().as_ref() != "MedlinePgn" {
@@ -8810,9 +9257,9 @@ pub mod xml {
                 return Ok(false);
             }
             let label = attr(e, "Label");
-            let text = c.text()?;
+            let text = c.marked()?;
             if !text.is_empty() {
-                v.push(Section { label: if label == "UNLABELLED" { String::new() } else { label }, text });
+                v.push(Section::new(if label == "UNLABELLED" { String::new() } else { label }, text));
             }
             Ok(true)
         })?;
@@ -8943,7 +9390,7 @@ pub mod xml {
                             }
                             Ok(true)
                         })?,
-                        "ArticleTitle" => w.title = title(c.text()?),
+                        "ArticleTitle" => w.title = title(c.marked()?),
                         "Language" => w.languages.push(c.text()?),
                         "AuthorList" if !attr_is(e, "Type", "editors") => w.authors = authors(c, keep)?,
                         "PublicationType" => w.types.push(c.text()?),
@@ -8968,7 +9415,7 @@ pub mod xml {
             w.kind = Kind::Book;
         }
         w.journal.title = book_title;
-        Ok(w)
+        Ok(w.settled())
     }
 
     // ---- full text in JATS ---------------------------------------------------------------------------
@@ -8981,6 +9428,9 @@ pub mod xml {
         links: Vec<(usize, usize, String, bool)>,
         in_link: bool,
         link_raised: bool,
+        in_raised: bool,
+        /// Where the last bracket ends that was put around raised citation numbers.
+        closed: usize,
     }
 
     impl Prose {
@@ -8991,6 +9441,18 @@ pub mod xml {
                 } else if !self.s.is_empty() && !self.s.ends_with([' ', '\n']) {
                     self.s.push(' ');
                 }
+            }
+        }
+
+        /// Full texts do not keep the marks around raised letters, only titles and abstracts do.
+        fn unmark(&mut self) {
+            let marks: Vec<usize> = self.s.char_indices().filter(|(_, c)| text::is_mark(*c)).map(|(i, _)| i).collect();
+            if !marks.is_empty() {
+                for (from, to, ..) in &mut self.links {
+                    *from -= marks.partition_point(|m| *m < *from);
+                    *to -= marks.partition_point(|m| *m < *to);
+                }
+                text::unmark(&mut self.s);
             }
         }
     }
@@ -9117,7 +9579,7 @@ pub mod xml {
                                 self.work.title = title(p.s);
                             }
                             "subtitle" => {
-                                let sub = c.text()?;
+                                let sub = c.marked()?;
                                 if !sub.is_empty() && !self.work.title.is_empty() {
                                     self.work.title = format!("{}: {sub}", self.work.title.trim_end_matches([':', ' ']));
                                 }
@@ -9371,7 +9833,7 @@ pub mod xml {
                                 l.text.push(' ');
                                 l.text.push_str(&text);
                             }
-                            _ => parts.push(Section { label: String::new(), text }),
+                            _ => parts.push(Section::new("", text)),
                         }
                     }
                     _ => return Ok(false),
@@ -9382,7 +9844,7 @@ pub mod xml {
             if lay {
                 let text = parts.into_iter().map(|s| s.text).collect::<Vec<_>>().join(" ");
                 if !text.is_empty() {
-                    self.work.sections.push(Section { label: Section::PLAIN.into(), text });
+                    self.work.sections.push(Section::new(Section::PLAIN, text));
                 }
             } else {
                 let lay = std::mem::take(&mut self.work.sections);
@@ -9406,7 +9868,8 @@ pub mod xml {
             if cites { without_numbers(&text) } else { text }
         }
 
-        fn add(&mut self, part: Part, p: Prose) {
+        fn add(&mut self, part: Part, mut p: Prose) {
+            p.unmark();
             let end = p.s.trim_end().len();
             if end == 0 {
                 return;
@@ -9428,6 +9891,7 @@ pub mod xml {
                     let mut p = Prose::default();
                     self.prose(c, &mut p)?;
                     self.path.truncate(depth);
+                    p.unmark();
                     let t = p.s.trim().to_owned();
                     self.add(Part::Heading, p);
                     if !t.is_empty() {
@@ -9568,14 +10032,15 @@ pub mod xml {
                         n @ ("sup" | "sub") => {
                             let (at, links) = (p.s.len(), p.links.len());
                             let sub = n == "sub";
+                            let outer = std::mem::replace(&mut p.in_raised, true);
                             self.prose(c, p)?;
+                            p.in_raised = outer;
                             if p.in_link {
                                 p.link_raised |= !sub;
                             } else if p.links.len() > links {
                                 bracket(p, at, links);
-                            } else if let Some(r) = text::raised(&p.s[at..], sub) {
-                                p.s.truncate(at);
-                                p.s.push_str(&r);
+                            } else {
+                                text::raise(&mut p.s, at, sub);
                             }
                         }
                         "fig"
@@ -9618,7 +10083,19 @@ pub mod xml {
             done?;
             let to = p.s.trim_end().len().max(at);
             p.links.push((at, to, rid, kind == "bibr"));
-            if p.link_raised {
+            // Some publishers do not mark raised numbers at all: "amidinates<xref>4</xref>,<xref>5</xref> and".
+            let number = p.s[at..to].trim_start();
+            let number = kind == "bibr" && !p.in_raised && number.starts_with(|c: char| c.is_ascii_digit()) && !CITED_YEAR.is_match(number);
+            let before = p.s[..at].trim_end_matches([',', ';', '-', '–', '−']);
+            if number && !p.link_raised && p.closed > 0 && before.len() == p.closed && before.len() < at {
+                p.s.truncate(to);
+                p.s.remove(p.closed - 1);
+                if let Some(l) = p.links.last_mut() {
+                    (l.0, l.1) = (l.0 - 1, l.1 - 1);
+                }
+                p.s.push(']');
+                p.closed = p.s.len();
+            } else if p.link_raised || number && p.s[..at].trim_end_matches([',', '.', ';', ':', ')', '%']).ends_with(char::is_alphabetic) {
                 bracket(p, at, links);
             }
             Ok(())
@@ -9758,7 +10235,7 @@ pub mod xml {
             if self.text.blocks.len() == self.front {
                 self.text.problems.push("This file holds the record and reference list, but no full text.".into());
             }
-            Paper { work: self.work, text: self.text }
+            Paper { work: self.work.settled(), text: self.text }
         }
     }
 
@@ -9822,8 +10299,9 @@ pub mod xml {
         if !have {
             p.s.push(']');
         }
+        p.closed = p.s.len();
         for (a, b, ..) in &mut p.links[first_link..] {
-            *a = a.saturating_add_signed(shift).min(top);
+            *a = (*a).max(at + lead).saturating_add_signed(shift).min(top);
             *b = b.saturating_add_signed(shift).min(top);
         }
     }
@@ -10123,7 +10601,7 @@ pub mod net {
     use crate::model::*;
     use crate::query::{Field, Node, Order, Query};
     use crate::refs::{self, Choice};
-    use crate::text::{self, squeeze, strip_markup, strip_tight_markup};
+    use crate::text::{self, read_markup, read_tight_markup, squeeze, strip_markup, strip_tight_markup};
     use futures::StreamExt;
     use futures::lock::{Mutex as Lane, MutexGuard as LaneGuard};
     use serde::{Deserialize, Serialize};
@@ -11684,11 +12162,11 @@ pub mod net {
         let mut out: Vec<Section> = Vec::new();
         let s = html.replace("<jats:", "<").replace("</jats:", "</").replace("<title>", "<h4>").replace("</title>", "</h4>");
         let mut add = |label: &str, body: &str| {
-            let text = strip_markup(body);
+            let text = read_markup(body);
             let label = squeeze(&strip_markup(label)).trim_end_matches(':').to_uppercase();
             if !text.is_empty() {
                 // A heading "Abstract" says nothing.
-                out.push(Section { label: if label == "ABSTRACT" { String::new() } else { label }, text });
+                out.push(Section::new(if label == "ABSTRACT" { String::new() } else { label }, text));
             }
         };
         let mut parts = s.split("<h4>");
@@ -11711,7 +12189,7 @@ pub mod net {
                 w.ids.set(id);
             }
         }
-        w.title = strip_markup(v.text("/title")).trim_end_matches('.').to_owned();
+        w.title = read_markup(v.text("/title")).trim_end_matches('.').to_owned();
         if w.title.starts_with('[') && w.title.ends_with(']') {
             w.title = w.title[1..w.title.len() - 1].trim_end_matches('.').to_owned();
         }
@@ -11809,7 +12287,7 @@ pub mod net {
         w.cited_by = count(v.number("/citedByCount"));
         w.cited_from = w.cited_by.map(|_| Source::EuropePmc);
         w.medline = !w.mesh.is_empty();
-        w
+        w.settled()
     }
 
     /// "journal article" as PubMed writes it, "Journal Article".
@@ -12122,11 +12600,11 @@ pub mod net {
         }
         // ".../pmc/articles/4221854", without the letters "PMC".
         w.ids.pmcid = v.text("/ids/pmcid").trim_end_matches('/').rsplit('/').next().and_then(|n| n.trim_start_matches("PMC").parse().ok());
-        w.title = strip_markup(v.text("/title"));
+        w.title = read_markup(v.text("/title"));
         let (text, cut) = rebuild_abstract(v.at("/abstract_inverted_index"));
-        let text = strip_markup(&text);
+        let text = read_markup(&text);
         if !text.is_empty() && crate::export::plausible_abstract(&text) {
-            w.sections = vec![Section { label: String::new(), text: if cut { text + " …" } else { text } }];
+            w.sections = vec![Section::new("", if cut { text + " …" } else { text })];
         }
         for a in v.list("/authorships") {
             let name = Some(a.text("/raw_author_name")).filter(|n| !n.is_empty()).unwrap_or(a.text("/author/display_name"));
@@ -12221,7 +12699,7 @@ pub mod net {
             };
             w.copies.push(OpenCopy { url: url.to_owned(), licence: licence(copy.text("/license")), version: version.into() });
         }
-        w
+        w.settled()
     }
 
     /// True for the name of a study group. Services often file one as a person, with "Group" as the family name.
@@ -12424,8 +12902,8 @@ pub mod net {
     pub fn crossref_work(v: &Value) -> Work {
         let mut w = Work { sources: vec![Source::Crossref], ..Default::default() };
         w.ids.doi = Some(v.text("/DOI").to_lowercase()).filter(|d| !d.is_empty());
-        w.title = strip_tight_markup(v.text("/title/0"));
-        let subtitle = strip_tight_markup(v.text("/subtitle/0"));
+        w.title = read_tight_markup(v.text("/title/0"));
+        let subtitle = read_tight_markup(v.text("/subtitle/0"));
         if !subtitle.is_empty() && !text::fold(&w.title).contains(&text::fold(&subtitle)) {
             w.title = format!("{}: {subtitle}", w.title.trim_end_matches([':', ' ']));
         }
@@ -12488,7 +12966,7 @@ pub mod net {
                 w.copies.extend(url.map(|url| OpenCopy { url, licence: name.to_owned(), version: "published".into() }));
             }
         }
-        w
+        w.settled()
     }
 
     fn crossref_reference(r: &Value, order: u32) -> Reference {
@@ -12557,7 +13035,7 @@ pub mod net {
     pub fn datacite_work(v: &Value) -> Work {
         let mut w = Work { sources: vec![Source::DataCite], ..Default::default() };
         w.ids.doi = Some(v.text("/doi").to_lowercase()).filter(|d| !d.is_empty());
-        w.title = strip_markup(v.text("/titles/0/title"));
+        w.title = read_markup(v.text("/titles/0/title"));
         for c in v.list("/creators") {
             let group = c.text("/nameType") == "Organizational";
             let a = if !group && !c.text("/familyName").is_empty() {
@@ -12612,7 +13090,7 @@ pub mod net {
         if let (Some(l), Some(url)) = (right, w.ids.doi.clone().and_then(|d| Id::Doi(d).url())) {
             w.copies.push(OpenCopy { url, licence: l.to_owned(), version: String::new() });
         }
-        w
+        w.settled()
     }
 
     // ---- OpenCitations and Semantic Scholar -----------------------------------------------------------
@@ -13090,10 +13568,10 @@ pub mod net {
         if w.ids.doi.is_none() && !id.text("/ArXiv").is_empty() {
             w.ids.doi = Some(format!("10.48550/arxiv.{}", id.text("/ArXiv").to_lowercase()));
         }
-        w.title = strip_markup(v.text("/title"));
-        let text = strip_markup(v.text("/abstract"));
+        w.title = read_markup(v.text("/title"));
+        let text = read_markup(v.text("/abstract"));
         if !text.is_empty() {
-            w.sections = vec![Section { label: String::new(), text }];
+            w.sections = vec![Section::new("", text)];
         }
         w.authors = v.list("/authors").iter().map(|a| a.text("/name")).filter(|n| !n.is_empty()).map(printed_name).collect();
         w.journal.title = Some(v.text("/journal/name")).filter(|n| !n.is_empty()).unwrap_or(v.text("/venue")).to_owned();
@@ -13122,7 +13600,7 @@ pub mod net {
         if !url.is_empty() {
             w.copies.push(OpenCopy { url: url.to_owned(), licence: licence(v.text("/openAccessPdf/license")), version: String::new() });
         }
-        w
+        w.settled()
     }
 
     const TRIAL_FIELDS: &str = "NCTId,BriefTitle,OfficialTitle,Acronym,OverallStatus,WhyStopped,StartDate,StudyFirstPostDate,LeadSponsorName,\
@@ -13139,7 +13617,7 @@ pub mod net {
         w.title = squeeze(p.text("/identificationModule/briefTitle"));
         let mut add = |label: &str, text: String| {
             if !text.is_empty() {
-                w.sections.push(Section { label: label.into(), text });
+                w.sections.push(Section::new(label, text));
             }
         };
         add("OFFICIAL TITLE", squeeze(p.text("/identificationModule/officialTitle")));
@@ -13458,6 +13936,33 @@ pub mod chain {
         }
     }
 
+    /// How promising a paper is: how closely it is tied to the person's papers, how often it is cited, and how much it is
+    /// like them (see [`Alike`]). A tie to one more paper counts more than being cited by one more stranger.
+    pub fn score(ties: f64, citations: u32, alike: f64) -> f64 {
+        2.0 * ties.max(0.01).ln() + f64::from(citations).ln_1p() + alike
+    }
+
+    /// Compares likenesses with each other. How alike two papers are depends on how much is known about them, so a
+    /// likeness says little by itself.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Alike {
+        mean: f64,
+        spread: f64,
+    }
+
+    impl Alike {
+        pub fn among(known: &[f64]) -> Alike {
+            let n = known.len().max(1) as f64;
+            let mean = known.iter().sum::<f64>() / n;
+            Alike { mean, spread: (known.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt() }
+        }
+
+        /// How far a likeness is from the average of the others. A paper without one is taken to be less alike than that.
+        pub fn of(&self, likeness: Option<f64>) -> f64 {
+            if self.spread > 1e-9 { likeness.map_or(-1.0, |x| (x - self.mean) / self.spread) } else { 0.0 }
+        }
+    }
+
     /// Puts the papers in the order in which to read them. Those that join most of the person's sets come first.
     ///
     /// `cited` says how often a paper is cited, as far as that is known. A paper without a known likeness is taken to be
@@ -13467,19 +13972,13 @@ pub mod chain {
         let sets = followed.iter().fold(0, |b, f| b | f.sets).count_ones() as usize;
         // With one paper in every set, the sets say no more than the papers do.
         let sets_matter = sets > 1 && followed.iter().filter(|f| f.sets != 0).count() > sets;
-        // How alike two papers are depends on how much is known about them, so each is compared with the others here.
-        let known: Vec<f64> = found.iter().filter_map(|l| l.likeness).collect();
-        let n = known.len().max(1) as f64;
-        let mean = known.iter().sum::<f64>() / n;
-        let spread = (known.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt();
+        let alike = Alike::among(&found.iter().filter_map(|l| l.likeness).collect::<Vec<_>>());
         for l in found.iter_mut() {
             let via: Vec<&Followed> = l.via().iter().filter_map(|i| by.get(i).copied()).collect();
             l.yours = via.iter().filter(|f| f.sets != 0).count();
             l.sets = via.iter().fold(0, |b, f| b | f.sets);
             let links: f64 = via.iter().map(|f| f.weight).sum();
-            let citations = f64::from(cited.get(&l.id).copied().unwrap_or(0));
-            let alike = if spread > 1e-9 { l.likeness.map_or(-1.0, |x| (x - mean) / spread) } else { 0.0 };
-            l.score = 2.0 * links.max(0.01).ln() + citations.ln_1p() + alike;
+            l.score = score(links, cited.get(&l.id).copied().unwrap_or(0), alike.of(l.likeness));
         }
         found.sort_by(|a, b| {
             let sets = if sets_matter { b.sets.count_ones().cmp(&a.sets.count_ones()) } else { std::cmp::Ordering::Equal };
@@ -13525,8 +14024,9 @@ pub mod chain {
 
     fn words(w: &Work) -> BTreeMap<String, f64> {
         let mut out: BTreeMap<String, f64> = BTreeMap::new();
-        for t in std::iter::once(&w.title).chain(w.sections.iter().map(|s| &s.text)) {
-            text::for_each_token(t, |_, t| {
+        let title = std::iter::once((&w.title, &w.title_raised));
+        for (t, raised) in title.chain(w.sections.iter().map(|s| (&s.text, &s.raised))) {
+            text::for_each_word(&text::with_marks(t, raised), |_, t| {
                 if t.chars().count() > 2 && !is_stopword(t) {
                     *out.entry(t.to_owned()).or_default() += 1.0;
                 }
@@ -13682,7 +14182,7 @@ pub mod index {
 
     /// The rules for cutting text into words and records into keys. Whoever changes them changes this name, and an
     /// index made under another name is built again.
-    const RULES: &str = "litgraph_1";
+    const RULES: &str = "litgraph_2";
     /// More words than this for one `*` cannot be looked at together. The search then says so.
     const MOST_ENDINGS: usize = 50_000;
 
@@ -15141,8 +15641,9 @@ CREATE VIEW lit.paper AS
 
     const COLUMNS: &str = "id, flags, cited_by, cited_from, published, version, kind, sources, title_hash, openalex, pmcid, doi, trial,
         title, journal, authors, body";
-    /// Bit 256 says that a full text is there; only the document table knows that.
-    const REPLACE: &str = "flags = excluded.flags | w.flags & 256, published = excluded.published, version = excluded.version, kind = excluded.kind, sources = excluded.sources, title_hash = excluded.title_hash, openalex = excluded.openalex,
+    /// Bit 256 says that a full text is there; only the document table knows that. The brackets are needed: PostgreSQL
+    /// reads `a | b & c` as `(a | b) & c`.
+    const REPLACE: &str = "flags = excluded.flags | (w.flags & 256), published = excluded.published, version = excluded.version, kind = excluded.kind, sources = excluded.sources, title_hash = excluded.title_hash, openalex = excluded.openalex,
         pmcid = excluded.pmcid, doi = excluded.doi, trial = excluded.trial, title = excluded.title, journal = excluded.journal,
         authors = excluded.authors, body = excluded.body, rev = pg_current_xact_id()";
 
@@ -15769,8 +16270,17 @@ CREATE VIEW lit.paper AS
         }
 
         /// Takes in one of PubMed's yearly or daily files. They may come in any order and several at a time: the newest
-        /// state of a record wins. With a search, matching records are stored, and all that the library already has.
-        pub async fn load_pubmed(&self, name: &str, xml: String, md5: &str, keep: Keep, only: Option<(&str, Plan)>) -> Result<Loaded> {
+        /// state of a record wins. With a search, matching records are stored, and all that the library already has. With
+        /// `again`, records that came from this very file are read anew.
+        pub async fn load_pubmed(
+            &self,
+            name: &str,
+            xml: String,
+            md5: &str,
+            keep: Keep,
+            only: Option<(&str, Plan)>,
+            again: bool,
+        ) -> Result<Loaded> {
             let known: HashSet<i32> = match only {
                 Some(_) => self.rows("SELECT id FROM lit.work WHERE id < 1000000000", &[]).await?.iter().map(|r| r.get(0)).collect(),
                 None => HashSet::new(),
@@ -15832,10 +16342,11 @@ CREATE VIEW lit.paper AS
                 "INSERT INTO lit.work AS w (id, flags, published, version, kind, sources, title_hash, pmcid, doi, title, journal, authors, body)
                  SELECT s.id, s.flags, s.published, $1, s.kind, s.sources, s.title_hash, s.pmcid, s.doi, s.title, s.journal, s.authors, s.body
                  FROM stage s LEFT JOIN lit.removed r ON r.pmid = s.id WHERE r.version IS NULL OR r.version < $1 ORDER BY s.id
-                 ON CONFLICT (id) DO UPDATE SET {REPLACE} WHERE w.version < excluded.version AND w.sources = 1"
+                 ON CONFLICT (id) DO UPDATE SET {REPLACE}
+                 WHERE (w.version < excluded.version OR $2 AND w.version = excluded.version) AND w.sources = 1"
             );
-            n.kept = t.execute(&sql, &[&v]).await.map_err(fail)? as usize;
-            n.kept += complete(&t, v).await?;
+            n.kept = t.execute(&sql, &[&v, &again]).await.map_err(fail)? as usize;
+            n.kept += complete(&t, v, again).await?;
             t.execute(
                 "INSERT INTO lit.cites AS k (work_id, cited, sources)
                  SELECT s.id, s.cited, array_fill(1::int2, ARRAY[cardinality(s.cited)]) FROM stage s JOIN lit.work w ON w.id = s.id
@@ -15879,13 +16390,13 @@ CREATE VIEW lit.paper AS
 
     /// Joins staged PubMed records with papers about which other services have already added something, and with papers
     /// that had no PubMed number before.
-    async fn complete(t: &Transaction<'_>, v: i32) -> Result<usize> {
+    async fn complete(t: &Transaction<'_>, v: i32, again: bool) -> Result<usize> {
         let read = |r: &Row| -> Result<Work> { serde_json::from_str(r.get("new")).map_err(|e| Error::parse("a PubMed record", e)) };
         let mut lines = Vec::new();
         let sql =
             "SELECT w.id, w.cited_by, w.cited_from, w.body::text AS body, s.body::text AS new FROM stage s JOIN lit.work w ON w.id = s.id
-                   WHERE w.version < $1 ORDER BY w.id FOR UPDATE OF w";
-        for r in t.query(sql, &[&v]).await.map_err(fail)? {
+                   WHERE w.version < $1 OR $2 AND w.version = $1 AND w.sources <> 1 ORDER BY w.id FOR UPDATE OF w";
+        for r in t.query(sql, &[&v, &again]).await.map_err(fail)? {
             let new = read(&r)?;
             lines.push(Line::new(r.get("id"), v, &update(work_of(&r)?, new))?);
         }
@@ -16622,6 +17133,18 @@ CREATE VIEW lit.paper AS
         }
     }
 
+    /// What became of a judgement.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+    pub struct Judged {
+        /// Papers that were judged: those of the given ones that are in the project.
+        pub papers: u64,
+        /// Papers whose full text was judged although this person had not judged their title and abstract. They count as
+        /// included there, so that the numbers of the flow diagram add up.
+        pub passed: u64,
+        /// Papers that are excluded by title and abstract. A judgement of their full text is kept, but does not count.
+        pub excluded: Vec<i32>,
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
     pub struct Decision {
         pub who: String,
@@ -16792,13 +17315,40 @@ CREATE VIEW lit.paper AS
             Ok(rows.iter().map(|r| r.get(0)).collect())
         }
         /// Records a judgement. `settles` ends a disagreement between reviewers. `Waiting` takes the last judgement back.
-        pub async fn decide(&self, project: i32, ids: &[i32], stage: Stage, verdict: Verdict, reason: &str, settles: bool) -> Result<u64> {
+        pub async fn decide(
+            &self,
+            project: i32,
+            ids: &[i32],
+            stage: Stage,
+            verdict: Verdict,
+            reason: &str,
+            settles: bool,
+        ) -> Result<Judged> {
             if verdict == Verdict::Conflict {
                 return Err(Error::input("Say include, exclude or maybe."));
             }
+            let mut c = self.client().await?;
+            let t = c.transaction().await.map_err(fail)?;
+            t.batch_execute(STILL).await.map_err(fail)?;
+            let ids = renumbered(ids, &moved(&*t, ids.iter().copied()).await?);
+            let mut j = Judged::default();
+            if stage == Stage::FullText && verdict != Verdict::Waiting {
+                let sql = "INSERT INTO lit.decision (project_id, work_id, who, stage, verdict, settles, reason)
+                           SELECT $2, s.work_id, $3, 1, 1, false, 'the full text was judged' FROM lit.standing s
+                           WHERE s.project_id = $2 AND s.work_id = ANY($1) AND s.stage = 1 AND s.verdict = 0
+                           AND NOT EXISTS (SELECT FROM (SELECT d.verdict FROM lit.decision d WHERE d.project_id = $2 AND d.work_id = s.work_id
+                               AND d.stage = 1 AND d.who = $3 AND NOT d.settles ORDER BY d.id DESC LIMIT 1) l WHERE l.verdict <> 0)";
+                j.passed = t.execute(sql, &[&ids, &project, &self.who]).await.map_err(fail)?;
+                let sql =
+                    "SELECT work_id FROM lit.standing WHERE project_id = $2 AND work_id = ANY($1) AND stage = 1 AND verdict = 2 ORDER BY 1";
+                j.excluded = t.query(sql, &[&ids, &project]).await.map_err(fail)?.iter().map(|r| r.get(0)).collect();
+            }
             let sql = "INSERT INTO lit.decision (project_id, work_id, who, stage, verdict, settles, reason)
                        SELECT $2, i.work_id, $3, $4, $5, $6, $7 FROM lit.item i WHERE i.project_id = $2 AND i.work_id = ANY($1)";
-            self.on_papers(sql, ids, &[&project, &self.who, &(stage as i16), &(verdict as i16), &settles, &reason]).await
+            let p: [&(dyn ToSql + Sync); 7] = [&ids, &project, &self.who, &(stage as i16), &(verdict as i16), &settles, &reason];
+            j.papers = t.execute(sql, &p).await.map_err(fail)?;
+            t.commit().await.map_err(fail)?;
+            Ok(j)
         }
         /// Papers this person has not judged yet. At the full-text stage only those that were not excluded before.
         pub async fn to_judge(&self, project: i32, stage: Stage, limit: i64) -> Result<Vec<i32>> {
@@ -18826,7 +19376,10 @@ pub mod pdf {
                     out.push_str(if bare { "]" } else { "" });
                 } else {
                     at.push((m.start, out.len()));
-                    out.push_str(&text::raised(inner, m.kind == MarkKind::Sub).unwrap_or_else(|| inner.to_owned()));
+                    let raised = out.len();
+                    out.push_str(inner);
+                    text::raise(&mut out, raised, m.kind == MarkKind::Sub);
+                    text::unmark(&mut out);
                 }
                 from = m.end;
             }
@@ -19373,12 +19926,12 @@ pub mod pdf {
                             s.text.push(' ');
                             s.text.push_str(lead);
                         }
-                        None => sections.push(Section { label: part.to_owned(), text: lead.to_owned() }),
+                        None => sections.push(Section::new(part, lead)),
                     }
                 }
                 for (k, c) in cuts.iter().enumerate() {
                     let end = cuts.get(k + 1).map_or(t.len(), |n| n.0);
-                    sections.push(Section { label: c.2.clone(), text: t[c.1..end].trim().to_owned() });
+                    sections.push(Section::new(c.2.clone(), t[c.1..end].trim()));
                 }
             }
             p.work.sections.retain(|s| !s.text.is_empty());
@@ -23897,9 +24450,20 @@ pub mod library {
                             self.db.hits(self.db.run(n).await?.id).await?.iter().map(|h| h.id).collect()
                         }
                         _ => {
-                            let items = self.db.items(self.db.project(name.trim()).await?.id).await?;
+                            let project = self.db.project(name.trim()).await?;
+                            let items = self.db.items(project.id).await?;
                             let wanted = Verdict::parse(kind);
                             let fits = |v: Verdict| wanted.map_or(v != Verdict::Exclude, |w| v == w);
+                            let out = items.iter().filter(|i| wanted.is_none() && !fits(i.verdict())).count();
+                            if out > 0 {
+                                self.inner.tell(&format!(
+                                    "Without the {} that you excluded from \"{}\". To see {}: lit list excluded:{}",
+                                    papers_word(out),
+                                    project.name,
+                                    if out == 1 { "it" } else { "them" },
+                                    project.name
+                                ));
+                            }
                             items.iter().filter(|i| fits(i.verdict())).map(|i| i.id).collect()
                         }
                     };
@@ -24666,6 +25230,15 @@ pub mod library {
             Ok(())
         }
 
+        /// The records of some papers, and how much each is like the person's own in its words and headings.
+        async fn alike(&self, own: &[i32], papers: &[i32]) -> Result<(HashMap<i32, Work>, HashMap<i32, f64>)> {
+            let works: HashMap<i32, Work> = self.db.get(papers).await?.into_iter().filter_map(|w| Some((w.id?, w))).collect();
+            let start = self.db.get(own).await?;
+            let topic = Topic::new(&start.iter().collect::<Vec<_>>(), works.values().chain(&start));
+            let likeness = works.iter().filter(|(_, w)| !w.title.is_empty()).map(|(id, w)| (*id, topic.likeness(w))).collect();
+            Ok((works, likeness))
+        }
+
         /// Looks more closely at the first `most` papers of the list: their records tell what they are about. The others
         /// stay behind them.
         async fn compare(&self, net: &Net, t: &mut Trail, most: usize) -> Result<Compared> {
@@ -24678,12 +25251,8 @@ pub mod library {
                 let one = t.cited.entry(id).or_default();
                 *one = n.max(*one);
             }
-            let works: HashMap<i32, Work> = self.db.get(&top).await?.into_iter().filter_map(|w| Some((w.id?, w))).collect();
-            let start = self.db.get(&t.own.keys().copied().collect::<Vec<_>>()).await?;
-            let topic = Topic::new(&start.iter().collect::<Vec<_>>(), works.values().chain(&start));
-            for l in &mut t.list[..judged] {
-                l.likeness = works.get(&l.id).filter(|w| !w.title.is_empty()).map(|w| topic.likeness(w));
-            }
+            let (works, likeness) = self.alike(&t.own.keys().copied().collect::<Vec<_>>(), &top).await?;
+            t.list[..judged].iter_mut().for_each(|l| l.likeness = likeness.get(&l.id).copied());
             chain::rank(&mut t.list[..judged], &t.followed, &t.cited);
             Ok(Compared { judged, bare, why, works })
         }
@@ -24871,30 +25440,55 @@ pub mod library {
     #[derive(Clone, Debug, Default, PartialEq, Serialize)]
     pub struct Relative {
         pub id: i32,
-        /// References it shares with the papers asked about.
+        /// How many of the papers asked about it cites or is cited by.
+        pub linked: usize,
+        /// References it shares with them.
         pub shared: usize,
         /// Papers that cite it together with one of them.
         pub together: usize,
-        /// It cites one of them or is cited by one.
-        pub linked: bool,
         /// Its place in PubMed's list of papers with similar wording.
         pub similar: Option<usize>,
+        /// How much its words and headings are like theirs, from 0 to 1. Only looked at for the most promising papers.
+        pub likeness: Option<f64>,
+        /// Decides the order. The number means nothing by itself.
+        pub score: f64,
+        /// All that ties it to the papers asked about, added up.
+        #[serde(skip)]
+        ties: f64,
     }
 
     impl Relative {
+        /// Puts the papers in the order in which to read them, by the same rule as [`chain::rank`].
+        fn rank(list: &mut [Relative], cited: &HashMap<i32, u32>) {
+            let alike = chain::Alike::among(&list.iter().filter_map(|r| r.likeness).collect::<Vec<_>>());
+            for r in list.iter_mut() {
+                r.score = chain::score(r.ties, cited.get(&r.id).copied().unwrap_or(0), alike.of(r.likeness));
+            }
+            list.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.id.cmp(&a.id)));
+        }
+
         /// Gives papers the numbers they have now. Two that turned out to be one are joined in the place of the first.
         fn renumber(list: &mut Vec<Relative>, now: &HashMap<i32, i32>) {
+            if now.is_empty() {
+                return;
+            }
+            let mut at: HashMap<i32, usize> = HashMap::with_capacity(list.len());
             let mut out: Vec<Relative> = Vec::with_capacity(list.len());
             for r in std::mem::take(list) {
                 let id = now.get(&r.id).copied().unwrap_or(r.id);
-                match out.iter_mut().find(|o| !now.is_empty() && o.id == id) {
-                    Some(first) => {
+                match at.get(&id) {
+                    Some(i) => {
+                        let first = &mut out[*i];
+                        first.linked = first.linked.max(r.linked);
                         first.shared = first.shared.max(r.shared);
                         first.together = first.together.max(r.together);
-                        first.linked |= r.linked;
                         first.similar = first.similar.or(r.similar);
+                        first.ties = first.ties.max(r.ties);
                     }
-                    None => out.push(Relative { id, ..r }),
+                    None => {
+                        at.insert(id, out.len());
+                        out.push(Relative { id, ..r });
+                    }
                 }
             }
             *list = out;
@@ -24911,7 +25505,7 @@ pub mod library {
 
     impl Library {
         /// Finds papers that share references with these, that are cited together with them, or that PubMed finds
-        /// similar in wording. None of the three needs a direct link.
+        /// similar in wording. None of the three needs a direct link, but one counts too.
         pub async fn related(&self, of: &[i32], limit: usize, typed: &str, into: Option<i32>) -> Result<Relatives> {
             let r = self.related_now(of, limit, typed, into).await;
             self.logged(r).await
@@ -24935,93 +25529,100 @@ pub mod library {
             let of = &self.db.current(of).await?[..];
             let own: HashSet<i32> = of.iter().copied().collect();
             let (cited, citing) = (self.db.cited(of).await?, self.db.citing(of).await?);
-            let ends = |m: &HashMap<i32, Vec<crate::db::Link>>| {
-                m.values().flatten().map(|l| l.id).filter(|i| !own.contains(i)).collect::<BTreeSet<i32>>()
-            };
-            let (references, citers) = (ends(&cited), ends(&citing));
+            let mut all: HashMap<i32, Relative> = HashMap::new();
+            let mut references: BTreeSet<i32> = BTreeSet::new();
+            // Papers that cite these, with how many of them each cites.
+            let mut citers: BTreeMap<i32, f64> = BTreeMap::new();
+            for id in of {
+                let other = |m: &HashMap<i32, Vec<crate::db::Link>>| -> BTreeSet<i32> {
+                    m.get(id).into_iter().flatten().map(|l| l.id).filter(|i| !own.contains(i)).collect()
+                };
+                let (down, up) = (other(&cited), other(&citing));
+                for near in down.union(&up) {
+                    let r = all.entry(*near).or_default();
+                    r.linked += 1;
+                    r.ties += 1.0;
+                }
+                references.extend(down);
+                up.iter().for_each(|i| *citers.entry(*i).or_default() += 1.0);
+            }
 
             // The other papers that cite the same references, and what else is cited along with these papers. The
             // National Institutes of Health answer this for hundreds of papers at once.
-            let mut references: Vec<i32> = references.iter().copied().collect();
+            let mut references: Vec<i32> = references.into_iter().collect();
             self.measure(&net, &references, &mut counts).await?;
             let count = |id: &i32, counts: &HashMap<i32, u32>| counts.get(id).copied().unwrap_or(0);
             references.retain(|r| count(r, &counts) <= COMMON);
             references.sort_by_key(|r| count(r, &counts));
             references.truncate(400);
-            let mut some_citers: Vec<i32> = citers.iter().rev().copied().collect();
-            some_citers.truncate(CITERS);
+            let some_citers: Vec<i32> = citers.keys().rev().copied().take(CITERS).collect();
             let one_way =
                 |citing: bool| Chain { sources: vec![Source::ICite], want: Want { references: !citing, citing }, ..Default::default() };
             self.gather(&net, &references, &one_way(true), &mut counts).await?;
             self.gather(&net, &some_citers, &one_way(false), &mut counts).await?;
-
-            let mut all: HashMap<i32, Relative> = HashMap::new();
-            let mut shared: HashMap<i32, f64> = HashMap::new();
             for (r, links) in self.db.citing(&references).await? {
                 // A rarely cited reference in common says more than one that everybody cites.
                 let weight = 1.0 / (std::f64::consts::E + f64::from(count(&r, &counts))).ln();
                 for l in links.iter().filter(|l| !own.contains(&l.id)) {
-                    *shared.entry(l.id).or_default() += weight;
-                    all.entry(l.id).or_default().shared += 1;
+                    let r = all.entry(l.id).or_default();
+                    r.shared += 1;
+                    r.ties += weight;
                 }
             }
-            let mut together: HashMap<i32, f64> = HashMap::new();
-            for links in self.db.cited(&some_citers).await?.values() {
-                let weight = 1.0 / (links.len() as f64).max(5.0).sqrt();
+            for (citer, links) in self.db.cited(&some_citers).await? {
+                // To stand in a short list with several of these papers says more than to stand in a long one with one.
+                let weight = citers.get(&citer).copied().unwrap_or(1.0) / (links.len() as f64).max(5.0).sqrt();
                 for l in links.iter().filter(|l| !own.contains(&l.id)) {
-                    *together.entry(l.id).or_default() += weight;
-                    all.entry(l.id).or_default().together += 1;
+                    let r = all.entry(l.id).or_default();
+                    r.together += 1;
+                    r.ties += weight;
                 }
-            }
-            for id in references.iter().chain(&citers) {
-                all.entry(*id).or_default().linked = true;
-            }
-
-            // Long reviews share references with everybody, and famous papers are cited along with everything: both are
-            // measured against their size, for as many as come into question.
-            let best = |m: &HashMap<i32, f64>, n: usize| {
-                let mut v: Vec<(i32, f64)> = m.iter().map(|(k, v)| (*k, *v)).collect();
-                v.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
-                v.truncate(n);
-                v
-            };
-            let (mut by_shared, mut by_together) = (best(&shared, 400), best(&together, 1_000));
-            let ids = |v: &[(i32, f64)]| v.iter().map(|x| x.0).collect::<Vec<i32>>();
-            self.gather(&net, &ids(&by_shared), &one_way(false), &mut counts).await?;
-            let lengths: HashMap<i32, usize> = self.db.cited(&ids(&by_shared)).await?.into_iter().map(|(k, v)| (k, v.len())).collect();
-            by_shared.iter_mut().for_each(|x| x.1 /= (lengths.get(&x.0).copied().unwrap_or(40) as f64).max(10.0).sqrt());
-            self.measure(&net, &ids(&by_together), &mut counts).await?;
-            by_together.iter_mut().for_each(|x| x.1 /= (f64::from(count(&x.0, &counts)) + 10.0).sqrt());
-            for v in [&mut by_shared, &mut by_together] {
-                v.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
             }
 
             let pmids: Vec<u32> = of.iter().filter(|i| **i < FIRST_LOCAL_ID).map(|i| *i as u32).take(20).collect();
-            let mut similar: HashMap<i32, i64> = HashMap::new();
+            // The sum of PubMed's scores, and in how many lists the paper stands.
+            let mut similar: HashMap<i32, (i64, f64)> = HashMap::new();
             if !pmids.is_empty() && !net.is_offline() {
                 match net.pubmed_similar(&pmids).await {
-                    Ok(v) => v.into_iter().flat_map(|x| x.1).for_each(|(id, score)| *similar.entry(id as i32).or_default() += score),
+                    Ok(v) => {
+                        for (id, score) in v.into_iter().flat_map(|x| x.1).filter(|x| !own.contains(&(x.0 as i32))) {
+                            let s = similar.entry(id as i32).or_default();
+                            *s = (s.0 + score, s.1 + 1.0);
+                        }
+                    }
                     Err(e) => drop(lost.insert(e.to_string())),
                 }
             }
-            let mut by_words: Vec<(i32, i64)> = similar.into_iter().filter(|x| !own.contains(&x.0)).collect();
-            by_words.sort_by_key(|x| (std::cmp::Reverse(x.1), std::cmp::Reverse(x.0)));
-            for (i, (id, _)) in by_words.iter().enumerate() {
-                all.entry(*id).or_default().similar = Some(i + 1);
+            let mut by_words: Vec<(i32, (i64, f64))> = similar.into_iter().collect();
+            by_words.sort_by_key(|x| (std::cmp::Reverse(x.1.0), std::cmp::Reverse(x.0)));
+            for (i, (id, (_, lists))) in by_words.into_iter().enumerate() {
+                let r = all.entry(id).or_default();
+                r.similar = Some(i + 1);
+                r.ties += 0.5 * lists;
             }
 
-            let lists = [ids(&by_shared), ids(&by_together), by_words.iter().map(|x| x.0).collect()];
-            let mut list: Vec<i32> = chain::fuse(&lists.iter().map(Vec::as_slice).collect::<Vec<_>>()).into_iter().map(|x| x.0).collect();
-            let total = list.len();
-            list.truncate(limit.clamp(1, 1_000));
-            let (bare, why) = self.hydrate(&net, &list).await?;
-            notes.extend(why);
+            // First by what ties them to these papers, then by citations as well, and of the best the records are read.
+            let total = all.len();
+            let limit = limit.clamp(1, 1_000);
+            let mut list: Vec<Relative> = all.into_iter().map(|(id, r)| Relative { id, ..r }).collect();
+            list.sort_by(|a, b| b.ties.total_cmp(&a.ties).then(b.id.cmp(&a.id)));
+            list.truncate(2_000);
+            let ids = |v: &[Relative]| v.iter().map(|r| r.id).collect::<Vec<i32>>();
+            self.measure(&net, &ids(&list), &mut counts).await?;
+            Relative::rank(&mut list, &counts);
+            list.truncate(400.max(2 * limit));
+            notes.extend(self.hydrate(&net, &ids(&list)).await?.1);
+            let now = self.db.moved(list.iter().map(|r| r.id)).await?;
+            Relative::renumber(&mut list, &now);
+            counts.extend(self.db.briefs(&ids(&list)).await?.into_iter().filter_map(|(id, b)| Some((id, b.cited_by?))));
+            let (_, likeness) = self.alike(of, &ids(&list)).await?;
+            list.iter_mut().for_each(|r| r.likeness = likeness.get(&r.id).copied());
+            Relative::rank(&mut list, &counts);
+            list.truncate(limit);
+            let bare = list.iter().filter(|r| r.likeness.is_none()).count();
             if bare > 0 {
                 notes.push(no_record(bare, "these papers"));
             }
-            let mut list: Vec<Relative> = list.into_iter().map(|id| Relative { id, ..all.remove(&id).unwrap_or_default() }).collect();
-            let now = self.db.moved(list.iter().map(|r| r.id)).await?;
-            Relative::renumber(&mut list, &now);
             notes.extend(lost.into_iter().filter(|s| !s.is_empty()));
             notes.extend(closed.as_deref().map(only_own_links));
             let hits: Vec<Hit> = list.iter().map(|r| Hit { id: r.id, ..Default::default() }).collect();
@@ -25248,6 +25849,35 @@ pub mod library {
                     return Ok((id, notes));
                 }
             }
+            if let Some(net) = net.filter(|_| own.ids.is_empty()) {
+                match self.by_title(&own.title, &first, net).await {
+                    Ok(works) => {
+                        let ids: Vec<Id> = works.iter().filter_map(|w| w.ids.best()).collect();
+                        if let [w] = &works[..] {
+                            notes.push(format!("The file gives no identifier. By its title it is {}, {}. If that is wrong, say which paper it is with --as.", ids[0], w.byline(2)));
+                            // PubMed's record is better, where there is one.
+                            let id = match self.obtain_by(net, &ids).await.map(|f| f.0[0]) {
+                                Ok(Some(id)) => id,
+                                other => {
+                                    if let Err(e) = other {
+                                        notes.push(format!("Its record could not be completed: {e}"));
+                                    }
+                                    self.db.put(works).await?.ids[0]
+                                }
+                            };
+                            return Ok((id, notes));
+                        }
+                        if works.len() > 1 {
+                            let each: Vec<String> = works.iter().zip(&ids).map(|(w, id)| format!("{id} ({})", w.byline(2))).collect();
+                            notes.push(format!(
+                                "The file gives no identifier, and its title fits several papers: {}. Say which one it is with --as.",
+                                each.join("; ")
+                            ));
+                        }
+                    }
+                    Err(e) => notes.push(format!("The file gives no identifier, and its title could not be looked up: {e}")),
+                }
+            }
             if own.title.is_empty() {
                 own.title = Path::new(name).file_stem().map_or_else(|| name.to_owned(), |s| s.to_string_lossy().replace(['_', '-'], " "));
                 notes.push(
@@ -25260,6 +25890,32 @@ pub mod library {
             }
             let id = self.db.put(vec![own]).await?.ids[0];
             Ok((id, notes))
+        }
+
+        /// Looks a paper up by its title. The title has to agree, and the first author has to stand on the first page.
+        /// Several papers can fit, a preprint and its journal version for example.
+        async fn by_title(&self, title: &str, first_page: &str, net: &Net) -> Result<Vec<Work>> {
+            let words: Vec<String> = text::title_key(title).split(' ').filter(|w| !w.is_empty()).map(str::to_owned).collect();
+            if words.len() < 5 {
+                return Ok(Vec::new());
+            }
+            let page = format!(" {} ", text::title_key(first_page));
+            let fitting = |works: Vec<Work>| -> Vec<Work> {
+                let mut seen = HashSet::new();
+                let fits = |w: &Work| {
+                    let author = w.authors.first().map(|a| text::title_key(&a.family)).unwrap_or_default();
+                    !author.is_empty() && page.contains(&format!(" {author} ")) && text::title_similarity(title, &w.title) > 0.93
+                };
+                works.into_iter().filter(|w| fits(w) && w.ids.best().is_some_and(|i| seen.insert(i))).collect()
+            };
+            let printed = Reference { text: title.to_owned(), ..Default::default() };
+            let found = fitting(net.match_reference(&printed).await?.1);
+            if !found.is_empty() {
+                return Ok(found);
+            }
+            let q = Query::parse(&words.iter().map(|w| format!("{w}[ti]")).collect::<Vec<_>>().join(" AND "));
+            let pmids = net.search(Source::PubMed, &q, Order::Best, 5).await?.pmids;
+            Ok(fitting(net.pubmed(&pmids, Keep::ALL).await?.0))
         }
 
         async fn keep_text(
@@ -25862,8 +26518,10 @@ pub mod library {
         pub only: String,
         /// Take only so many of the newest files.
         pub newest: Option<usize>,
-        /// Read the files from this folder, or this one file, in place of fetching them.
-        pub from: Option<PathBuf>,
+        /// Read these files, or all in these folders, in place of fetching them.
+        pub from: Vec<PathBuf>,
+        /// Read files again that were taken in before, for example to keep more of them.
+        pub again: bool,
         /// Keep affiliations, grants and the text of references too, which takes about half as much space again.
         pub everything: bool,
         /// Files to work on at the same time, 0 for the usual number.
@@ -25911,41 +26569,44 @@ pub mod library {
                 report.notes.extend(left_out);
                 Some((q.canonical(), plan))
             };
-            let mut files: Vec<(String, From)> = match &ask.from {
-                None => net.pubmed_files().await?.into_iter().map(|f| (f.name.clone(), From::Net(f))).collect(),
-                Some(p) => {
-                    let bad = |e: std::io::Error| Error::Io(format!("{} cannot be read: {e}", p.display()));
-                    let paths = if p.is_dir() {
-                        let mut v = Vec::new();
-                        for e in std::fs::read_dir(p).map_err(bad)? {
-                            v.push(e.map_err(bad)?.path());
-                        }
-                        v
-                    } else {
-                        vec![p.clone()]
-                    };
-                    let name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    paths
-                        .into_iter()
-                        .map(|p| (name(&p), From::Disk(p)))
-                        .filter(|(n, _)| n.ends_with(".xml") || n.ends_with(".xml.gz"))
-                        .collect()
+            let mut files: Vec<(String, From)> = Vec::new();
+            if ask.from.is_empty() {
+                files.extend(net.pubmed_files().await?.into_iter().map(|f| (f.name.clone(), From::Net(f))));
+            }
+            for p in &ask.from {
+                const ENDS: &str = "The names of PubMed files end in .xml.gz or .xml.";
+                let bad = |e: std::io::Error| Error::Io(format!("{} cannot be read: {e}", p.display()));
+                let named = |p: PathBuf| {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    (name.ends_with(".xml") || name.ends_with(".xml.gz")).then_some((name, From::Disk(p)))
+                };
+                if std::fs::metadata(p).map_err(bad)?.is_dir() {
+                    let before = files.len();
+                    for e in std::fs::read_dir(p).map_err(bad)? {
+                        files.extend(named(e.map_err(bad)?.path()));
+                    }
+                    if files.len() == before {
+                        return Err(Error::input(format!("There is no PubMed file in {}. {ENDS}", p.display())));
+                    }
+                } else {
+                    files.push(named(p.clone()).ok_or_else(|| Error::input(format!("{} is not a PubMed file. {ENDS}", p.display())))?);
                 }
-            };
+            }
             files.sort_by(|a, b| a.0.cmp(&b.0));
+            files.dedup_by(|a, b| a.0 == b.0);
             if let Some(n) = ask.newest {
                 files.drain(..files.len().saturating_sub(n));
             }
             let search = plan.as_ref().map_or("", |p| p.0.as_str());
             let done = self.db.files(search).await?;
             let all = files.len();
-            files.retain(|f| !done.contains_key(&f.0));
+            files.retain(|f| ask.again || !done.contains_key(&f.0));
             report.skipped = all - files.len();
             let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
             let at_once = if ask.at_once == 0 { (threads / 2).clamp(1, 4) } else { ask.at_once.clamp(1, 8) };
             let keep = if ask.everything { Keep::ALL } else { Keep::SLIM };
             let total = files.len();
-            if ask.from.is_none() && total > 50 {
+            if ask.from.is_empty() && total > 50 {
                 // Measured on files of 2026: a file is 45 MB to fetch, and one of the yearly set fills about 80 MB here.
                 let yearly = files.iter().filter(|f| matches!(&f.1, From::Net(f) if f.yearly)).count();
                 let room = if plan.is_none() && yearly > 0 {
@@ -25978,7 +26639,7 @@ pub mod library {
                 })
                 .await
                 .map_err(worker_failed)??;
-                self.db.load_pubmed(&name, xml, &md5, keep, plan.as_ref().map(|p| (p.0.as_str(), p.1.clone()))).await
+                self.db.load_pubmed(&name, xml, &md5, keep, plan.as_ref().map(|p| (p.0.as_str(), p.1.clone())), ask.again).await
             };
             let mut work = std::pin::pin!(
                 futures::stream::iter(files.into_iter().map(|(name, from)| {
@@ -25996,8 +26657,11 @@ pub mod library {
                         report.kept += kept;
                         report.deleted += deleted;
                         in_a_row = 0;
-                        self.inner
-                            .tell(&format!("{name}: {kept} papers stored. {} of {total} files done.", report.files + report.failed.len()));
+                        self.inner.tell(&format!(
+                            "{name}: {} new or changed. {} of {total} files done.",
+                            papers_word(kept),
+                            report.files + report.failed.len()
+                        ));
                     }
                     Err(e) => {
                         in_a_row += 1;
@@ -26189,13 +26853,17 @@ Services: pubmed, europepmc (with preprints), openalex, crossref, semanticschola
             view: View,
         },
         /// Follow citations in both directions and rank what they lead to
+        ///
+        /// First come papers that many of yours are linked to. How often a paper is cited, and how much its words and
+        /// headings are like those of your papers, count as well. Each paper in the list says what it is linked to.
         Chain(ChainArgs),
         /// Find papers that share references, are cited together, or read alike
         Related {
+            /// Numbers of the last list (3, 2-5, all), PubMed numbers, DOIs, or a group such as project:Name
             #[arg(required = true)]
             papers: Vec<String>,
             /// Put the papers found into this project
-            #[arg(long, value_name = "PROJECT")]
+            #[arg(long, alias = "into", value_name = "PROJECT")]
             to: Option<String>,
             #[command(flatten)]
             view: View,
@@ -26203,12 +26871,14 @@ Services: pubmed, europepmc (with preprints), openalex, crossref, semanticschola
         /// List papers again: the last result, or any others
         #[command(alias = "last")]
         List {
+            /// Numbers of the last list (3, 2-5, all), PubMed numbers, DOIs, or a group such as project:Name
             papers: Vec<String>,
             #[command(flatten)]
             view: View,
         },
         /// Show everything your library knows about a paper
         Show {
+            /// Numbers of the last list (3, 2-5, all), PubMed numbers, DOIs, or a group such as project:Name
             #[arg(required = true)]
             papers: Vec<String>,
             /// Print the full text, if it has been read in
@@ -26232,15 +26902,18 @@ Services: pubmed, europepmc (with preprints), openalex, crossref, semanticschola
             #[arg(long = "as", value_name = "PAPER")]
             paper: Option<String>,
             /// Put the paper into this project
-            #[arg(long, value_name = "PROJECT")]
+            #[arg(long, alias = "into", value_name = "PROJECT")]
             to: Option<String>,
         },
         /// Fetch the full text of open articles and read it
         Fetch {
+            /// Numbers of the last list (3, 2-5, all), PubMed numbers, DOIs, or a group such as project:Name
             #[arg(required = true)]
             papers: Vec<String>,
         },
         /// Say which paper a reference of a full text stands for
+        #[command(after_help = "lit confirm 4 17 pmid:31535829       reference 17 of full text 4 is this paper
+\"lit show 3 --references\" lists the references of a paper that has a full text, with their numbers.")]
         Confirm {
             /// Number of the full text
             text: i32,
@@ -26267,14 +26940,21 @@ lit project private Heart review     or: lit project public Heart review
 lit project delete Heart review      the papers stay in your library")]
         Project(ProjectArgs),
         /// Put papers into a project: lit add 3 5-7 to Heart review
-        Add { words: Vec<String> },
+        Add {
+            /// Papers, "to", and the project
+            words: Vec<String>,
+        },
         /// Take papers out of a project: lit remove 3 from Heart review
-        Remove { words: Vec<String> },
+        Remove {
+            /// Papers, "from", and the project
+            words: Vec<String>,
+        },
         /// Go through a project paper by paper and include or exclude each
         Screen {
+            /// Name of the project
             project: Vec<String>,
             /// Judge the full texts, after titles and abstracts
-            #[arg(long)]
+            #[arg(long, aliases = ["fulltext", "full"])]
             full_text: bool,
         },
         /// Include papers: lit include 3 5 in Heart review
@@ -26286,17 +26966,29 @@ lit project delete Heart review      the papers stay in your library")]
         /// Take back your judgement of papers
         Undecide(JudgeArgs),
         /// Write a note on a paper: lit note 3 good methods section
-        Note { words: Vec<String> },
+        Note {
+            /// A paper, and what you want to note; or "delete" and the number of a note
+            words: Vec<String>,
+        },
         /// Tag papers: lit tag 3 5-7 as methods. Without words, list all tags
-        Tag { words: Vec<String> },
+        Tag {
+            /// Papers, "as", and the tag
+            words: Vec<String>,
+        },
         /// Remove a tag: lit untag 3 from methods
-        Untag { words: Vec<String> },
+        Untag {
+            /// Papers, "from", and the tag
+            words: Vec<String>,
+        },
         /// Show or define concept sets, your own names for searches
         #[command(after_help = "lit concept set gliosis = microglia* OR astrocyt* OR \"glial activation\"
 lit search \"#gliosis AND BRCA1\"
 lit concept                          all sets
 lit concept delete gliosis")]
-        Concept { words: Vec<String> },
+        Concept {
+            /// "set", a name, "=" and a search; or "delete" and a name
+            words: Vec<String>,
+        },
         /// Take in references: RIS, BibTeX, PubMed, CSL-JSON, or a list of DOIs and PubMed numbers
         ///
         /// Nothing about the file is sent anywhere, unless you add --online. Then the full records are fetched, and
@@ -26305,18 +26997,19 @@ lit concept delete gliosis")]
             #[arg(required = true, value_name = "FILE")]
             files: Vec<PathBuf>,
             /// Put the papers into this project
-            #[arg(long, value_name = "PROJECT")]
+            #[arg(long, alias = "into", value_name = "PROJECT")]
             to: Option<String>,
         },
         /// Write papers as RIS, BibTeX, CSL-JSON, CSV, JSON, APA or Vancouver references
         Export {
+            /// Numbers of the last list (3, 2-5, all), PubMed numbers, DOIs, or a group such as project:Name
             #[arg(required = true)]
             papers: Vec<String>,
             /// ris, bibtex, csl, csv, json, apa, vancouver or ids
-            #[arg(long = "as", value_name = "FORMAT")]
+            #[arg(long = "as", alias = "format", value_name = "FORMAT")]
             format: Option<String>,
             /// File to write; without it the references are printed
-            #[arg(long, short, value_name = "FILE")]
+            #[arg(long, short, alias = "output", value_name = "FILE")]
             out: Option<PathBuf>,
             /// Include abstracts. Most are under copyright: keep such a file to yourself
             #[arg(long)]
@@ -26324,6 +27017,7 @@ lit concept delete gliosis")]
         },
         /// List earlier searches and chains, or show one of them in full
         History {
+            /// Number of one search or chain
             run: Option<i32>,
             /// Only those done for this project
             #[arg(long, value_name = "PROJECT")]
@@ -26341,26 +27035,34 @@ lit concept delete gliosis")]
         /// Load MeSH, genes, journals, retractions, or PubMed itself into your library
         #[command(after_help = "lit load basics                       MeSH, gene names, journals and the Retraction Watch list
 lit load pubmed --newest 30           the newest daily files
+lit load pubmed Downloads/pubmed      files that you have, from a folder or one by one
 lit load pubmed --only \"heart failure\"  all of PubMed, keeping what matches
 lit load pubmed                       all of PubMed: about 40 million papers, many hours, over 100 GB")]
         Load {
             /// basics, mesh, genes, journals, retractions or pubmed
             what: String,
+            /// PubMed: read these files or folders instead of fetching them
+            #[arg(value_name = "FILE")]
+            files: Vec<PathBuf>,
             /// PubMed: keep only papers that match this search
             #[arg(long, value_name = "SEARCH", default_value = "")]
             only: String,
             /// PubMed: take only the newest files
             #[arg(long, value_name = "N")]
             newest: Option<usize>,
-            /// PubMed: read the files from this folder instead of fetching them
+            /// PubMed: the same as naming the folder without --from
             #[arg(long, value_name = "FOLDER")]
-            from: Option<PathBuf>,
+            from: Vec<PathBuf>,
+            /// PubMed: read files again that were loaded before, for example with --everything
+            #[arg(long)]
+            again: bool,
             /// PubMed: keep affiliations, grants and printed references too
             #[arg(long)]
             everything: bool,
         },
         /// Bring the search index up to date, or build it anew
         Index {
+            /// Build it anew from the database
             #[arg(long)]
             rebuild: bool,
         },
@@ -26374,7 +27076,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
     #[derive(Clone, Debug, Args)]
     struct View {
         /// How many papers to show; 0 shows all
-        #[arg(long, default_value_t = 20, value_name = "N")]
+        #[arg(long, alias = "limit", default_value_t = 20, value_name = "N")]
         show: usize,
         /// Number to start from
         #[arg(long, default_value_t = 1, value_name = "N")]
@@ -26386,6 +27088,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
 
     #[derive(Debug, Args)]
     struct SearchArgs {
+        /// What to look for
         #[arg(required = true)]
         words: Vec<String>,
         /// Services to ask, separated by commas, or "all"
@@ -26401,7 +27104,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
         #[arg(long, value_name = "PROJECT")]
         within: Option<String>,
         /// Put the papers found into this project
-        #[arg(long, value_name = "PROJECT")]
+        #[arg(long, alias = "into", value_name = "PROJECT")]
         to: Option<String>,
         /// Refuse a search with mistakes instead of repairing it
         #[arg(long)]
@@ -26446,7 +27149,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
         #[arg(long)]
         fresh: bool,
         /// Put the papers of the list into this project
-        #[arg(long, value_name = "PROJECT")]
+        #[arg(long, alias = "into", value_name = "PROJECT")]
         to: Option<String>,
         #[command(flatten)]
         view: View,
@@ -26454,6 +27157,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
 
     #[derive(Debug, Args)]
     struct ProjectArgs {
+        /// Name of the project, or what to do with it
         words: Vec<String>,
         /// What the project is about
         #[arg(long)]
@@ -26473,12 +27177,13 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
 
     #[derive(Debug, Args)]
     struct JudgeArgs {
+        /// Papers, "in", and the project
         words: Vec<String>,
         /// The reason
-        #[arg(long, default_value = "", value_name = "REASON")]
+        #[arg(long, aliases = ["because", "reason"], default_value = "", value_name = "REASON")]
         why: String,
         /// This judges the full text, not title and abstract
-        #[arg(long)]
+        #[arg(long, aliases = ["fulltext", "full"])]
         full_text: bool,
         /// This settles a disagreement between reviewers
         #[arg(long)]
@@ -26757,7 +27462,11 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
             Error::Io(match e.kind() {
                 NotFound => format!("There is no file called \"{f}\"."),
                 PermissionDenied => format!("You have no right to read \"{f}\"."),
-                IsADirectory => format!("\"{f}\" is a folder. Name the files in it, for example: {f}/*.pdf"),
+                IsADirectory => {
+                    let f = f.to_string();
+                    let f = f.trim_end_matches('/');
+                    format!("\"{f}\" is a folder. Name the files in it, for example: {f}/*.pdf")
+                }
                 _ => format!("\"{f}\" cannot be read: {e}"),
             })
         })
@@ -27061,8 +27770,9 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
                 Command::Export { papers, format, out, abstracts } => self.export(&papers, format, out, abstracts).await,
                 Command::History { run, project, show } => self.history(run, project, show).await,
                 Command::Sent { show } => self.sent(show).await,
-                Command::Load { what, only, newest, from, everything } => {
-                    self.load(&what, LoadPubMed { only, newest, from, everything, at_once: 0 }).await
+                Command::Load { what, files, only, newest, from, again, everything } => {
+                    let from = [files, from].concat();
+                    self.load(&what, LoadPubMed { only, newest, from, again, everything, at_once: 0 }).await
                 }
                 Command::Index { rebuild } => {
                     let s = if rebuild { self.lib.rebuild().await? } else { self.lib.sync().await? };
@@ -27286,6 +27996,10 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
             let mut s = String::new();
             found.reports.iter().for_each(|r| s.push_str(&report(r)));
             put!(s, "\nNew since the earlier runs of \"{}\": {}.\n", found.run.typed, papers(new.len()));
+            if new.is_empty() {
+                put!(s, "Your last list stays as it was. All that this search finds: lit list run:{}", found.run.id);
+                return Ok(Answer { json: json!({ "search": found, "new": [] }), text: s });
+            }
             let (list, data) = self.page(&new, view, |w| where_found(&found.query, w, false)).await?;
             s.push_str(&list);
             Ok(Answer { json: json!({ "search": found, "new": data }), text: s })
@@ -27373,7 +28087,9 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
                     if let Some(n) = l.similar {
                         why.push(format!("number {n} in PubMed's list of similar articles"));
                     }
-                    if l.linked {
+                    if l.linked > 0 && of.len() > 1 {
+                        why.push(format!("directly linked to {} of the {}", number(l.linked), papers(of.len())));
+                    } else if l.linked > 0 {
                         why.push("linked by a direct citation".to_owned());
                     }
                     (vec![format!("Why: {}", why.join("; "))], json!(l))
@@ -27782,15 +28498,37 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
         async fn judge(&self, a: JudgeArgs, v: Verdict) -> Result<Answer> {
             let (ids, p) = self.papers_of(&a.words, &["in", "from", "to"]).await?;
             let stage = if a.full_text { Stage::FullText } else { Stage::Abstract };
-            let n = self.lib.db.decide(p.id, &ids, stage, v, &a.why, a.settle).await?;
+            let j = self.lib.db.decide(p.id, &ids, stage, v, &a.why, a.settle).await?;
+            let n = j.papers;
+            let of = if a.full_text { " by the full text" } else { "" };
+            let how = [(a.full_text, " --full-text"), (a.settle, " --settle")].into_iter().filter(|h| h.0).map(|h| h.1).collect::<String>();
             let mut s = match v {
-                Verdict::Waiting => format!("Your judgement of {} in \"{}\" was taken back.\n", papers(n as i64), p.name),
-                _ => format!("Judged {} in \"{}\": {}. To undo: lit undecide {}\n", papers(n as i64), p.name, v.name(), a.words.join(" ")),
+                Verdict::Waiting => format!("Your judgement of {}{of} in \"{}\" was taken back.\n", papers(n as i64), p.name),
+                _ => format!(
+                    "Judged {}{of} in \"{}\": {}. To undo: lit undecide {}{how}\n",
+                    papers(n as i64),
+                    p.name,
+                    v.name(),
+                    a.words.join(" ")
+                ),
             };
             if (n as usize) < ids.len() {
                 put!(s, "{} not in the project. Add first: lit add … to {}", are(ids.len() - n as usize), p.name);
             }
-            Ok(say(s))
+            if j.passed > 0 {
+                put!(s, "You had not judged title and abstract of {}, so that is now \"include\" as well.", papers(j.passed as i64));
+            }
+            if !j.excluded.is_empty() {
+                let which: Vec<String> = j.excluded.iter().take(20).map(|i| Id::of(*i).to_string()).collect();
+                put!(
+                    s,
+                    "{} excluded by title and abstract, so the judgement of the full text does not count. To change that: lit include {} in {}",
+                    are(j.excluded.len()),
+                    which.join(" "),
+                    p.name
+                );
+            }
+            Ok(Answer { json: json!(j), text: s })
         }
 
         async fn note(&self, words: &[String]) -> Result<Answer> {
@@ -27824,8 +28562,12 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
                 self.lib.db.tag(&ids, &name).await?;
                 Ok(say(format!("Tagged {} as \"{name}\". List them with: lit list tag:{name}\n", papers(ids.len()))))
             } else {
-                self.lib.db.untag(&ids, &name).await?;
-                Ok(say(format!("Took the tag \"{name}\" off {}.\n", papers(ids.len()))))
+                let n = self.lib.db.untag(&ids, &name).await?;
+                if n == 0 {
+                    let which = if ids.len() == 1 { "That paper does not have" } else { "None of these papers has" };
+                    return Err(Error::input(format!("{which} the tag \"{name}\". To see all tags: lit tag")));
+                }
+                Ok(say(format!("Took the tag \"{name}\" off {}.\n", papers(n as i64))))
             }
         }
 
@@ -28103,6 +28845,9 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
             let l = &self.lib;
             let (mut s, mut data) = (String::new(), serde_json::Map::new());
             let what = what.to_lowercase();
+            if what != "pubmed" && !ask.from.is_empty() {
+                return Err(Error::input("Only PubMed can be loaded from files, for example: lit load pubmed pubmed26n1776.xml.gz"));
+            }
             let wants = |names: &[&str]| matches!(what.as_str(), "basics" | "all" | "vocabulary") || names.contains(&what.as_str());
             let mut known = false;
             let mut wrong = Vec::new();
@@ -28155,7 +28900,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, ma
                 put!(s, "PubMed: {} read, {} loaded before.", many(r.files, "file", "files"), number(r.skipped));
                 put!(
                     s,
-                    "Of {}, {} were stored and {} removed. Source: U.S. National Library of Medicine.",
+                    "Of {}, {} were new or changed; PubMed has removed {}. Source: U.S. National Library of Medicine.",
                     many(r.records, "record", "records"),
                     number(r.kept),
                     number(r.deleted)

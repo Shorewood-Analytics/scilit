@@ -173,3 +173,124 @@ fn sentences_survive_abbreviations() {
     let long = "word ".repeat(500);
     assert!(text::sentence_around(&long, 1000, 1004, 100, false).len() <= 110);
 }
+
+#[test]
+fn raised_numbers_do_not_change_the_word_before_them() {
+    let body = "<p>BRCA1<sup>25,27</sup> and TP53<sup>124–126</sup> (10<sup>2.5</sup> of 10<sup>5</sup> CD4<sup>+</sup> cells, the 4<sup>th</sup> day, Trem2<sup>−/−</sup>, PM<sub>2.5</sub>).</p>";
+    let file = JATS.replace("<p>Raised numbers cite", &format!("{body}<p>Raised numbers cite"));
+    let p = xml::jats(&file).unwrap().remove(0);
+    let t = p.text.blocks.iter().find(|b| b.text.starts_with("BRCA1")).unwrap();
+    assert_eq!(t.text, "BRCA1²⁵,²⁷ and TP53¹²⁴⁻¹²⁶ (10^2.5 of 10⁵ CD4⁺ cells, the 4th day, Trem2⁻/⁻, PM2.5).");
+    let file = PUBMED.replace("It got better.", "It got better.<sup>1,2</sup> BRCA1<sup>3,4</sup>");
+    let mut works = Vec::new();
+    xml::pubmed(&file, Keep::ALL, |w| {
+        works.push(w);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(works[0].sections[1].text, "It got better.¹,² BRCA1³,⁴");
+}
+
+/// Some publishers set citation numbers right behind a word and do not mark them as raised.
+#[test]
+fn citation_numbers_never_join_the_word_before_them() {
+    let x = |n: u32, s: &str| format!(r#"<xref rid="r{n}" ref-type="bibr">{s}</xref>"#);
+    let body = format!(
+        "Such as ketiminates,{} amidinates{} and guanidinates{},{},{}–{} are used.{} Among them (Smith,{}) and [{}, {}] stay.",
+        x(1, "1"),
+        x(2, "2"),
+        x(1, "4f"),
+        x(2, "4h"),
+        x(1, "1"),
+        x(3, "3"),
+        x(3, "3"),
+        x(2, "2003a"),
+        x(1, "1"),
+        x(2, "2"),
+    );
+    let i = JATS.find("Raised numbers cite").unwrap();
+    let file = format!("{}{body} {}", &JATS[..i], &JATS[i..]);
+    let p = xml::jats(&file).unwrap().remove(0);
+    let b = p.text.blocks.iter().position(|b| b.text.starts_with("Such as")).unwrap();
+    let text = &p.text.blocks[b].text;
+    let want =
+        "Such as ketiminates, [1] amidinates [2] and guanidinates [4f,4h,1–3] are used. [3] Among them (Smith,2003a) and [1, 2] stay.";
+    assert!(text.starts_with(want), "{text}");
+    let seen: Vec<(&str, u32, bool)> = p
+        .text
+        .mentions
+        .iter()
+        .filter(|m| m.block as usize == b && (m.start as usize) < want.len())
+        .map(|m| (&text[m.start as usize..m.end as usize], m.reference, m.in_range))
+        .collect();
+    let plain: Vec<(&str, u32)> = seen.iter().filter(|m| !m.2).map(|m| (m.0, m.1)).collect();
+    assert_eq!(plain, [("1", 1), ("2", 2), ("4f", 1), ("4h", 2), ("1", 1), ("3", 3), ("3", 3), ("2003a", 2), ("1", 1), ("2", 2)]);
+    assert!(seen.iter().any(|m| m.2 && m.1 == 2), "the range holds the second one: {seen:?}");
+}
+
+/// What PubMed itself finds in such records, asked on 24 December 2026 for one record of each kind.
+#[test]
+fn raised_letters_are_found_as_in_pubmed() {
+    use litgraph::query::{Doc, Query};
+    let read = |title: &str| {
+        let file = PUBMED.replace("Ca<sup>2+</sup> handling &amp; <i>BRCA1</i> in CD4<sup>+</sup> T&#x2009;cells.", &format!("{title}."));
+        let mut works = Vec::new();
+        xml::pubmed(&file, Keep::ALL, |w| {
+            works.push(w);
+            Ok(())
+        })
+        .unwrap();
+        works.remove(0)
+    };
+    for (title, shown, found, not) in [
+        (
+            "Blood CXCR5<sup>hi</sup> B cells",
+            "Blood CXCR5hi B cells",
+            &["CXCR5", "CXCR5hi", "\"CXCR5 hi\"", "hi", "\"CXCR5hi B cells\""][..],
+            &["\"CXCR5 B cells\""][..],
+        ),
+        (
+            "BRAF<sup>V600E</sup>-mutant glioma",
+            "BRAFV600E-mutant glioma",
+            &["BRAF", "V600E", "\"BRAF V600E\"", "\"BRAF V600E mutant\"", "BRAFV600E", "BRAF[gene]", "V600E[variant]"],
+            &["\"BRAF glioma\""],
+        ),
+        ("PM<sub>2.5</sub> at home", "PM2.5 at home", &["PM", "2.5", "\"PM 2.5\"", "\"PM2.5 at home\""], &["\"PM at home\""]),
+        ("SUV<sub>max</sub> in PET", "SUVmax in PET", &["SUV", "SUVmax", "\"SUV max\"", "\"SUVmax in PET\""], &["\"SUV in PET\""]),
+        ("HbA<sub>1c</sub> and diet", "HbA1c and diet", &["HbA", "HbA1c", "\"HbA 1c\"", "1c", "\"HbA1c and diet\""], &[]),
+        ("The A<sub>2A</sub>AR in mice", "The A2AAR in mice", &["A2AAR", "A2A", "\"A 2A\"", "\"A 2A AR\""], &[]),
+        ("On the 6<sup>th</sup> day", "On the 6th day", &["6th", "\"6 th\"", "\"6th day\""], &[]),
+        ("Msh2<sup>-/-</sup> mice", "Msh2⁻/⁻ mice", &["Msh2", "\"Msh2-/-\"", "\"Msh2 mice\"", "\"Msh2-/- mice\""], &[]),
+        ("Nfe2l2<sup>fl/fl</sup> mice", "Nfe2l2fl/fl mice", &["Nfe2l2", "\"Nfe2l2 fl/fl\"", "\"fl fl\""], &["\"Nfe2l2 mice\""]),
+        ("Role of p21<sup>Cip1</sup>", "Role of p21Cip1", &["p21", "Cip1", "p21Cip1", "\"p21 Cip1\""], &[]),
+        ("At 10<sup>4</sup>-10<sup>5</sup> IU/mL", "At 10⁴-10⁵ IU/mL", &["\"10 5\"", "10(5)"], &["105", "104"]),
+        ("<sup>99m</sup>Tc-MAA scans", "99mTc-MAA scans", &["99m", "Tc", "\"99m Tc\"", "99mTc", "\"99mTc-MAA scans\""], &[]),
+        ("2<sup>-ΔΔCt</sup> and 10<sup>-3.5</sup>", "2^-ΔΔCt and 10^-3.5", &["3.5"], &["103.5"]),
+        ("Norditropin<sup>®</sup> at 5 mL<sup>- 1</sup>", "Norditropin® at 5 mL⁻¹", &["Norditropin"], &[]),
+    ] {
+        let w = read(title);
+        assert_eq!(w.title, shown);
+        let doc = Doc::new(&w);
+        let ok = |q: &str| Query::parse(&if q.contains('[') { q.to_owned() } else { format!("{q}[ti]") }).matches(&doc);
+        found.iter().for_each(|q| assert!(ok(q), "{q} should find {title}"));
+        not.iter().for_each(|q| assert!(!ok(q), "{q} should not find {title}"));
+    }
+    // Tags that the publisher sent as if they were words, and a quantity in angle brackets.
+    let w = read("Trem2&lt;sup&gt;R47H&lt;/sup&gt; and &lt;i&gt;APOE&lt;/i&gt; at the rate &lt;k&gt; &amp;amp; more");
+    assert_eq!((w.title.as_str(), w.title_raised.len()), ("Trem2R47H and APOE at the rate <k> &amp; more", 1));
+    assert!(Query::parse("Trem2[ti] AND \"Trem2 R47H\"[ti]").matches(&Doc::new(&w)));
+    // Where the letters stood is kept, comes back from a file, and goes to reference managers.
+    let w = read("KRAS<sup>G12C</sup> and GABA<sub>A</sub>");
+    let saved = serde_json::to_string(&w).unwrap();
+    assert!(!saved.contains("\\u00"), "{saved}");
+    assert_eq!(serde_json::from_str::<litgraph::model::Work>(&saved).unwrap(), w);
+    use litgraph::export::{self, Format};
+    let csl = export::write(std::slice::from_ref(&w), Format::CslJson, false);
+    assert!(csl.contains("KRAS<sup>G12C</sup> and GABA<sub>A</sub>"), "{csl}");
+    let bib = export::write(std::slice::from_ref(&w), Format::Bibtex, false);
+    assert!(bib.contains(r"{KRAS\textsuperscript{G12C}} and {GABA\textsubscript{A}}"), "{bib}");
+    for file in [csl, bib] {
+        let again = export::read(file.as_bytes()).unwrap().works.remove(0);
+        assert_eq!((&again.title, &again.title_raised), (&w.title, &w.title_raised), "{file}");
+    }
+}
