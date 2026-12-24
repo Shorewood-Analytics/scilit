@@ -332,6 +332,7 @@ mod tests {
             },
             cites: Vec::new(),
             place: None,
+            loose: Vec::new(),
         }
     }
 

@@ -521,6 +521,24 @@ pub struct Record {
     /// The place in the service's own list of results, from 1, when it came from a search.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<u32>,
+    /// References that the service gives as text only, without an identifier, in its words.
+    /// They are kept so that no cited work drops out of sight.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose: Vec<String>,
+}
+
+impl Record {
+    /// What `source` said about `work`, with no references and no place in a list.
+    #[must_use]
+    pub fn new(source: SourceId, work: Work) -> Self {
+        Self {
+            source,
+            work,
+            cites: Vec::new(),
+            place: None,
+            loose: Vec::new(),
+        }
+    }
 }
 
 /// How a work came to be in a list. A work can have several routes.

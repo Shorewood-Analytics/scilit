@@ -781,6 +781,7 @@ mod tests {
                 work: work.clone(),
                 cites: Vec::new(),
                 place: None,
+                loose: Vec::new(),
             }],
             work,
             cites: cites.iter().map(|c| (*c).to_owned()).collect(),

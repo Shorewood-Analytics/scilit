@@ -273,6 +273,7 @@ mod tests {
                     },
                     cites: cites.iter().map(|c| format!("openalex:{c}")).collect(),
                     place: None,
+                    loose: Vec::new(),
                 },
                 None,
             )

@@ -480,6 +480,7 @@ fn work(v: &Value) -> Option<Record> {
         work,
         cites,
         place: None,
+        loose: Vec::new(),
     })
 }
 
