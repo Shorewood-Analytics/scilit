@@ -1,0 +1,20 @@
+[package]
+name = "litgraph-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "litgraph in a web page that works by itself"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+futures = "0.3.34"
+js-sys = "0.3.107"
+litgraph = { path = "..", default-features = false, features = ["pdf"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+# Exactly the version of the program `wasm-bindgen` that ../build.sh runs.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4.80" # used by the code that #[wasm_bindgen] makes for async functions

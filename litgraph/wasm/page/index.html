@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- The page can talk to these services and to nobody else, whatever is in it. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https://eutils.ncbi.nlm.nih.gov https://www.ebi.ac.uk https://api.openalex.org https://api.crossref.org https://api.semanticscholar.org https://clinicaltrials.gov https://icite.od.nih.gov https://api.opencitations.net https://doi.org https://api.datacite.org; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>litgraph: find papers and check references</title>
+<link rel="stylesheet" href="page.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<a class="skip" href="#search" hidden data-ready>Skip to the search</a>
+<header class="top">
+<h1>litgraph</h1>
+<p>Find papers, follow their citations, and see where a paper cites each of its references.</p>
+<nav aria-label="On this page" hidden data-ready>
+<ul>
+<li><a href="#search">Search</a></li>
+<li><a href="#files">Files</a></li>
+<li><a href="#found">Results</a></li>
+<li><a href="#yours">Your papers</a></li>
+<li><a href="#about">About this page</a></li>
+</ul>
+</nav>
+</header>
+
+<main>
+<div id="start" class="say" role="status">
+<p><strong>This page is getting ready. If you still read this after a while, it does not work here.</strong></p>
+<p>It needs JavaScript and WebAssembly. One of them may be missing in this browser, or not allowed in this place. Try another browser that is up to date, or open the page by itself and not inside another one.</p>
+<p>You can also search right away here:</p>
+<div class="row">
+<a class="big" href="https://pubmed.ncbi.nlm.nih.gov/" target="_blank" rel="noopener">PubMed (new tab)</a>
+<a class="big" href="https://europepmc.org/" target="_blank" rel="noopener">Europe PMC (new tab)</a>
+</div>
+</div>
+
+<div hidden data-ready>
+<section aria-labelledby="search">
+<h2 id="search" tabindex="-1">Search</h2>
+<form id="ask">
+<label for="typed">What are you looking for?</label>
+<p class="hint" id="typed-hint">Plain words, a PubMed search, or the DOI or PubMed number of a paper.</p>
+<input id="typed" type="text" enterkeyhint="search" autocomplete="off" aria-describedby="typed-hint">
+<div class="row">
+<button class="main">Search</button>
+<button type="button" id="explain">Show what would be sent</button>
+</div>
+<div role="status"></div>
+<button type="button" class="stop" hidden>Stop waiting</button>
+<details>
+<summary>More choices</summary>
+<fieldset id="search-services">
+<legend>Services to ask</legend>
+<label class="tick"><input type="checkbox" value="pubmed" checked> PubMed</label>
+<label class="tick"><input type="checkbox" value="europepmc" checked> Europe PMC</label>
+<label class="tick"><input type="checkbox" value="openalex" checked> OpenAlex</label>
+<label class="tick"><input type="checkbox" value="crossref"> Crossref</label>
+<label class="tick"><input type="checkbox" value="semanticscholar"> Semantic Scholar</label>
+<label class="tick"><input type="checkbox" value="trials"> ClinicalTrials.gov</label>
+</fieldset>
+<label for="order">Order</label>
+<select id="order">
+<option value="best">Best match first</option>
+<option value="newest">Newest first</option>
+<option value="oldest">Oldest first</option>
+<option value="cited">Most cited first</option>
+</select>
+<label for="limit">Most papers from each service</label>
+<select id="limit">
+<option>20</option>
+<option selected>50</option>
+<option>100</option>
+<option>200</option>
+</select>
+</details>
+</form>
+</section>
+
+<section aria-labelledby="files">
+<h2 id="files" tabindex="-1">Files</h2>
+<p>An article (PDF, or XML from PubMed Central) shows which reference is cited where, and which one never is. A list of references can be RIS, BibTeX, PubMed (NBIB) or CSL-JSON.</p>
+<form id="open">
+<label for="file">Choose a file</label>
+<p class="hint" id="file-hint">It is read as soon as you have chosen it, on this computer. Nothing of it is sent anywhere.</p>
+<input id="file" type="file" aria-describedby="file-hint">
+<label for="pasted">Or paste references, PubMed numbers or DOIs</label>
+<textarea id="pasted" autocomplete="off"></textarea>
+<div class="row"><button>Read what I pasted</button></div>
+<div role="status"></div>
+</form>
+</section>
+
+<section aria-labelledby="found">
+<h2 id="found" tabindex="-1">Results</h2>
+<details id="others" hidden>
+<summary>Other results of this visit</summary>
+<ul class="papers" role="list"></ul>
+</details>
+<div id="result"><p>There is nothing here yet.</p></div>
+</section>
+
+<section aria-labelledby="yours">
+<h2 id="yours" tabindex="-1">Your papers</h2>
+<p id="count" role="status"></p>
+<button type="button" id="back" hidden>Put back what I removed</button>
+<div id="selected" hidden>
+<form id="follow">
+<button class="main">Follow their citations</button>
+<p class="hint">Finds what they cite and what cites them, the most promising papers first.</p>
+<div role="status"></div>
+<button type="button" class="stop" hidden>Stop waiting</button>
+<details>
+<summary>More choices for citations</summary>
+<fieldset id="follow-services">
+<legend>Services to ask for citations</legend>
+<label class="tick"><input type="checkbox" value="icite" checked> NIH iCite</label>
+<label class="tick"><input type="checkbox" value="openalex" checked> OpenAlex</label>
+<label class="tick"><input type="checkbox" value="crossref" checked> Crossref</label>
+<label class="tick"><input type="checkbox" value="opencitations"> OpenCitations</label>
+</fieldset>
+</details>
+</form>
+<form id="complete" hidden>
+<button>Get the missing records</button>
+<p class="hint">Some of your papers are known by number only. Their numbers are sent to services that keep records, for example PubMed and Crossref.</p>
+<div role="status"></div>
+<button type="button" class="stop" hidden>Stop waiting</button>
+</form>
+<form id="write">
+<label for="format">Format</label>
+<select id="format">
+<option value="ris" data-ending="ris">RIS, for Zotero, EndNote and Mendeley</option>
+<option value="bibtex" data-ending="bib">BibTeX</option>
+<option value="csl" data-ending="json">CSL-JSON</option>
+<option value="csv" data-ending="csv">Table, for Excel and Sheets</option>
+<option value="apa" data-ending="txt">Reference list, APA</option>
+<option value="vancouver" data-ending="txt">Reference list, Vancouver</option>
+<option value="ids" data-ending="txt">Identifiers only</option>
+<option value="json" data-ending="json">Everything, to go on here another day</option>
+</select>
+<label class="tick"><input type="checkbox" id="abstracts" aria-describedby="abstracts-hint"> With abstracts</label>
+<p class="hint" id="abstracts-hint">Most abstracts are under copyright, so do not pass them on.</p>
+<div class="row">
+<button type="button" id="save">Save as a file</button>
+<button type="button" id="copy">Copy as text</button>
+</div>
+<div role="status"></div>
+<div id="written" hidden>
+<label for="text">Your papers as text</label>
+<textarea id="text" readonly></textarea>
+</div>
+</form>
+<details>
+<summary>Look through them or remove some</summary>
+<button type="button" id="clear">Remove all</button>
+<ol class="papers" role="list"></ol>
+</details>
+</div>
+</section>
+</div>
+</main>
+
+<footer class="end">
+<section aria-labelledby="about">
+<h2 id="about" tabindex="-1">About this page</h2>
+<p>Your browser does all the work itself and asks the services directly. A search goes to those that you have ticked, and the numbers of your papers go to those that know citations. Missing records come from PubMed, Europe PMC, OpenAlex, Crossref, DataCite or ClinicalTrials.gov, and NIH iCite tells how often papers are cited. All of them see what is asked and the address of your computer, as with any page that you open. This page sends nothing to anybody else.</p>
+<p>Files that you open stay on this computer. The page stores nothing: when you close it, your papers and results are gone. To go on another day, save your papers in the format “Everything”, and open that file here again.</p>
+<p>A paper without a warning may still have been retracted. The page knows only what the records of the services say. Search words are sent as you type them, without the synonyms that the full program adds.</p>
+<p>PubMed and MeSH data come from the U.S. National Library of Medicine; its terms: <a class="big" href="https://www.ncbi.nlm.nih.gov/About/disclaimer.html" target="_blank" rel="noopener">https://www.ncbi.nlm.nih.gov/About/disclaimer.html (new tab)</a></p>
+<details id="sent" hidden data-ready>
+<summary>What this page has sent</summary>
+<ul><li>Nothing so far.</li></ul>
+</details>
+<p><a class="big" href="licences.txt" target="_blank" rel="noopener">Licences of the software in this page (new tab)</a></p>
+</section>
+</footer>
+</body>
+</html>
