@@ -12,6 +12,7 @@ use litgraph::model::*;
 use litgraph::query::Query;
 use litgraph::refs::Certainty;
 use litgraph::xml::Keep;
+use serde_json::json;
 
 fn doi(s: &str) -> Id {
     Id::Doi(s.into())
@@ -608,6 +609,37 @@ fn searches_projects_and_lists_are_remembered() {
         let kept = anna.runs(None, 10).await.unwrap().len() + bo.runs(None, 10).await.unwrap().len();
         assert_eq!(kept, 7, "the record of what was done stays");
         assert_eq!(anna.get(&[1, 2]).await.unwrap().len(), 2, "the papers stay");
+    });
+}
+
+#[test]
+#[ignore = "needs PostgreSQL"]
+fn parameters_belong_to_a_person_or_to_a_project() {
+    with_database(async |s| {
+        let (anna, ben) = (s.db("anna").await, s.db("ben").await);
+        let heart = anna.add_project(&Project { name: "Heart".into(), reviewers: 1, ..Default::default() }).await.unwrap().id;
+        let save = async |db: &Db, project, change: serde_json::Value| db.set_profile(project, change.as_object().unwrap()).await;
+        save(&anna, None, json!({ "show": 5, "order": "newest" })).await.unwrap();
+        save(&ben, Some(heart), json!({ "show": 7, "abstracts": null })).await.unwrap();
+        // One change leaves the rest as it is, and null takes away.
+        save(&anna, None, json!({ "show": null, "rounds": 2 })).await.unwrap();
+        let (own, of_heart) = (anna.profile(None).await.unwrap().unwrap(), anna.profile(Some(heart)).await.unwrap().unwrap());
+        assert_eq!((own.project.as_deref(), json!(own.params)), (None, json!({ "order": "newest", "rounds": 2 })));
+        assert_eq!(
+            (of_heart.project.as_deref(), of_heart.by.as_str(), json!(of_heart.params)),
+            (Some("Heart"), "ben", json!({ "show": 7 }))
+        );
+        assert_eq!(ben.profile(None).await.unwrap(), None);
+        // Never both, and never nobody.
+        let (client, connection) = tokio_postgres::connect(&s.url, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        for owner in [format!("'ben', {heart}"), "NULL, NULL".into()] {
+            let sql = format!("INSERT INTO lit.profile (who, project_id, params, changed_by) VALUES ({owner}, '{{}}', 'ben')");
+            assert_eq!(client.execute(&sql, &[]).await.unwrap_err().code().unwrap().code(), "23514", "{owner}");
+        }
+        assert!(ben.remove_profile(Some(heart)).await.unwrap() && !ben.remove_profile(Some(heart)).await.unwrap());
+        assert!(matches!(save(&ben, Some(heart + 1), json!({ "show": 7 })).await, Err(Error::NotFound(_))));
+        assert_eq!(anna.profile(None).await.unwrap(), Some(own));
     });
 }
 

@@ -14,6 +14,7 @@ use litgraph::query::Order;
 use litgraph::words::Reader;
 use litgraph::{Error, export, refs};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
 const ARTICLE: &str = r#"<?xml version="1.0"?>
@@ -439,7 +440,8 @@ fn a_parameter_is_read_the_way_people_type_it() {
         ("round", "2 rounds", "2"),
         ("follow", "50", "50"),
         ("keep", "200", "200"),
-        ("show", "all", "0"),
+        ("show", "all", "all"),
+        ("show", "0", "all"),
         ("abstract", "Yes", "yes"),
         ("abstracts", "off", "no"),
         ("format", "endnote", "ris"),
@@ -461,6 +463,7 @@ fn a_parameter_is_read_the_way_people_type_it() {
         let offers = match p.allowed {
             Allowed::Services(all) => all.iter().map(|s| s.name().to_owned()).chain(["library".to_owned()]).collect(),
             Allowed::One(all) => all.iter().map(|s| s.to_string()).collect(),
+            Allowed::Number(0, to) => vec!["all".to_owned(), litgraph::text::number(to as i64)],
             Allowed::Number(from, to) => vec![from.to_string(), litgraph::text::number(to as i64)],
             Allowed::Search => vec!["none".to_owned()],
         };
@@ -632,9 +635,9 @@ fn people_and_projects_keep_parameters_of_their_own() {
         let before = anna.db.profile(None).await.unwrap();
         assert_eq!(before.as_ref().unwrap().params.keys().collect::<Vec<_>>(), ["rounds", "services"]);
         for (wrong, says) in [
-            (&["keep", "10", "order", "random", "most", "0"][..], vec!["\"order\" is", "\"most\" is", "Nothing was saved"]),
-            (&["keep", "10", "always", "2015:2026[dp] AND (crispr"], vec!["\"always\" is not clear", "Nothing was saved"]),
-            (&["keep", "10", "always", "crispr[xyz]"], vec!["[xyz]", "Nothing was saved"]),
+            (&["keep", "10", "order", "random", "most", "0"][..], vec!["\"order\" is", "\"most\" is", "Nothing was changed"]),
+            (&["keep", "10", "always", "2015:2026[dp] AND (crispr"], vec!["\"always\" is not clear", "Nothing was changed"]),
+            (&["keep", "10", "always", "crispr[xyz]"], vec!["[xyz]", "Nothing was changed"]),
         ] {
             let e = anna.set_profile(None, &changes(wrong)).await.unwrap_err();
             assert!(matches!(e, Error::Input(_)) && says.iter().all(|s| e.to_string().contains(s)), "{e}");
@@ -642,11 +645,18 @@ fn people_and_projects_keep_parameters_of_their_own() {
         assert_eq!(anna.db.profile(None).await.unwrap(), before);
 
         // A project can start with the parameters of another one or with one's own. What was there before is gone.
-        assert_eq!(anna.copy_profile(None, Some(heart)).await.unwrap(), None);
+        let old = anna.db.profile(Some(heart)).await.unwrap().unwrap().params;
+        let (replaced, note) = anna.copy_profile(None, Some(heart)).await.unwrap();
         assert_eq!(anna.db.profile(Some(heart)).await.unwrap().unwrap().params, before.unwrap().params);
         assert_eq!(value(&of(&ben, &[heart]).await, "show"), ("5".into(), Whose::Person));
+        // What a change replaces can be saved again, and then all is as it was.
+        assert_eq!((&replaced, note), (&changes(&["rounds", "2", "services", "", "show", "7"]), None));
+        let back = anna.set_profile(Some(heart), &replaced).await.unwrap();
+        assert_eq!(back, changes(&["rounds", "3", "services", "PubMed, Europe PMC", "show", ""]));
+        assert_eq!(anna.db.profile(Some(heart)).await.unwrap().unwrap().params, old);
+        assert_eq!(anna.set_profile(Some(heart), &changes(&["round", "2", "keep", ""])).await.unwrap(), [], "nothing is different");
         anna.set_profile(Some(secret), &changes(&["always", "myostatin[ti]"])).await.unwrap();
-        let said = anna.copy_profile(Some(secret), Some(heart)).await.unwrap().unwrap();
+        let said = anna.copy_profile(Some(secret), Some(heart)).await.unwrap().1.unwrap();
         assert!(said.contains("private") && said.contains("myostatin[ti]"), "{said}");
         assert!(ben.db.remove_profile(None).await.unwrap() && !ben.db.remove_profile(None).await.unwrap());
         assert!(ben.copy_profile(None, Some(heart)).await.is_err(), "there is nothing to copy");
@@ -745,11 +755,20 @@ fn lit(s: &Scratch, args: &[&str]) -> Answer {
 }
 
 fn lit_with(s: &Scratch, args: &[&str], input: &str) -> Answer {
+    start(s, Command::new(env!("CARGO_BIN_EXE_lit")).args(args), input)
+}
+
+/// Copies a command out of an answer into a shell.
+fn copied(s: &Scratch, line: &str) -> Answer {
+    let line = line.replacen("lit ", &format!("'{}' ", env!("CARGO_BIN_EXE_lit")), 1);
+    start(s, Command::new("/bin/sh").args(["-c", &line]), "")
+}
+
+fn start(s: &Scratch, command: &mut Command, input: &str) -> Answer {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("litgraph-home-{}", std::process::id()));
-    let mut run = Command::new(env!("CARGO_BIN_EXE_lit"))
-        .args(args)
+    let mut run = command
         .env_clear()
         .env("HOME", &home)
         .env("LIT_DATABASE_URL", &s.url)
@@ -830,6 +849,151 @@ fn the_commands_answer_in_words_and_with_the_right_code() {
         assert_eq!(lit(s, &["list", "excluded:Heart editing", "--json"]).result.matches("\"nr\"").count(), 1);
         assert_eq!(sent(&lib).await, Vec::<String>::new());
         std::fs::remove_dir_all(&folder).unwrap();
+    });
+}
+
+/// What somebody has saved once counts from then on. It is always said, and it never counts against what is typed.
+#[test]
+#[ignore = "needs PostgreSQL"]
+fn the_commands_go_by_what_is_saved() {
+    with_database(async |s| {
+        let lib = library(s).await;
+        let mut old = work(Source::PubMed, &[Id::Pmid(14)], "CRISPR and kidneys, long ago");
+        old.date = Date::new(2010, 5, 0);
+        lib.db.put(vec![old]).await.unwrap();
+        lib.db.add_links(&[(11, vec![12, 13, 14])], Source::OpenAlex, true).await.unwrap();
+        let try_all = |all: &[(&str, i32, &[&str], &[&str])]| {
+            for (typed, code, says, silent) in all {
+                let args: Vec<&str> = typed.split(' ').chain(["--offline"]).collect();
+                let a = lit(s, &args);
+                assert_eq!(a.code, *code, "{typed}\n{}", a.text);
+                says.iter().for_each(|w| assert!(a.text.contains(w), "{typed} should say {w:?}\n{}", a.text));
+                silent.iter().for_each(|w| assert!(!a.text.contains(w), "{typed} should not say {w:?}\n{}", a.text));
+            }
+        };
+        try_all(&[
+            (
+                "profile",
+                0,
+                &["You have saved no parameters yet.", "\nservices: (PubMed)\n", "\nalways: (none)\n", "\nshow: (20)\n"],
+                &["from your"],
+            ),
+            ("crispr OR kidneys", 0, &["\n4 papers, search"], &["From your profile"]),
+            (
+                "profile set always 2015:2026[dp]",
+                0,
+                &["Saved in your profile: always 2015:2026[dp].\n", "published from 2015 to 2026", "To undo: lit profile unset always\n"],
+                &[],
+            ),
+            ("crispr OR kidneys", 0, &["From your profile: always 2015:2026[dp].\n", "\n3 papers, search"], &["long ago", "services"]),
+            ("crispr OR kidneys --no-profile", 0, &["\n4 papers, search", "long ago"], &["From your profile"]),
+            ("search kidneys --preview", 0, &["From your profile: always", "PubMed would get:\n   kidneys AND 2015:2026[dp]"], &[]),
+            ("project new Heart review", 0, &["Heart review"], &["parameters"]),
+            ("add pmid:11 pmid:12 pmid:13 to Heart review", 0, &["3 papers"], &[]),
+            // How much is shown is told when a list looks different because of it.
+            ("profile set show = 2", 0, &["Saved in your profile: show 2."], &[]),
+            ("list project:Heart review", 0, &["From your profile: show 2.\n", "Shown: 1 to 2 of 3"], &["always"]),
+            ("list --from 2", 0, &["\n3. "], &["From your profile"]),
+            ("list --show 1", 0, &["Shown: 1 to 1 of 3"], &["From your profile"]),
+            ("list --show all", 0, &["\n3. "], &["Shown:", "From your profile"]),
+            // A project counts more than its user, and what is typed counts more than both.
+            (
+                "profile set abstracts yes for Heart review",
+                0,
+                &["Saved in the profile of \"Heart review\": abstracts yes."],
+                &["your profile"],
+            ),
+            ("profile abstracts=no", 0, &["Saved in your profile: abstracts no."], &[]),
+            (
+                "list Heart review",
+                0,
+                &["From the profile of \"Heart review\": abstracts yes.\nFrom your profile: show 2.", "in the heart as well"],
+                &[],
+            ),
+            ("list Heart review --abstracts=no", 0, &["From your profile: show 2."], &["abstracts yes", "in the heart as well"]),
+            ("list pmid:13", 0, &["Kidneys"], &["From", "Something else"]),
+            ("project Heart review", 0, &["Its parameters: abstracts yes. To see all: lit profile Heart review\n"], &["always"]),
+            (
+                "profile hart review",
+                0,
+                &[
+                    "Parameters of \"Heart review\", changed by anna 20",
+                    "\nabstracts: yes\n",
+                    "\nalways: (2015:2026[dp], from your profile)\n",
+                ],
+                &["You have saved"],
+            ),
+            // Chains and related papers.
+            ("profile set direction to forward", 0, &["direction forward"], &[]),
+            ("chain pmid:11", 0, &["always 2015:2026[dp]; direction forward.\n"], &["rounds", "\n1. "]),
+            ("chain pmid:11 --both", 0, &["match \"2015:2026[dp]\"", "Kidneys"], &["direction", "long ago"]),
+            ("chain pmid:11 --back --no-profile", 0, &["long ago"], &["From", "match"]),
+            ("profile set follow 7", 0, &[], &[]),
+            ("chain pmid:11 --both --rounds 1", 0, &["From your profile: always 2015:2026[dp].\n"], &["follow"]),
+            ("chain pmid:11 --both --rounds 2", 0, &["From your profile: always 2015:2026[dp]; follow 7.\n"], &[]),
+            ("chain pmid:11 --rounds 6", 2, &["\"rounds\" is a number from 1 to 5, not \"6\"."], &[]),
+            ("chain pmid:11 --both --forward", 2, &["cannot be used with"], &[]),
+            ("history", 0, &["From your profile: show 2.", "always 2015:2026[dp] (", "Shown: the newest 2."], &[]),
+            (
+                "history --show all",
+                0,
+                &["crispr OR kidneys (4 papers)", "crispr OR kidneys, always 2015:2026[dp] (3 papers)"],
+                &["From", "Shown"],
+            ),
+            // Mistakes change nothing and say what to do.
+            ("profile set servces pubmed", 2, &["Did you mean \"services\"?"], &["Saved"]),
+            ("profile set order random", 2, &["best, newest, oldest or cited", "Nothing was changed."], &["Saved"]),
+            ("profile set order", 2, &["best, newest, oldest or cited", "lit profile unset order"], &["Saved"]),
+            ("profile set", 2, &["for example: lit profile set services"], &[]),
+            ("profile set order newest for Lung review", 1, &["\"Lung review\"", "\"Heart review\""], &["Saved"]),
+            ("profile set always looking for genes", 1, &["\"genes\"", "quotation marks"], &["Saved"]),
+            ("profile set email anna@example.org", 2, &["never part of a profile"], &["Saved"]),
+            ("profile unset", 2, &["lit profile unset always"], &[]),
+            ("profile unset order", 2, &["Nothing of that is set in your profile."], &["Took"]),
+            ("profile copy Heart review", 2, &["lit profile copy mine to Heart review"], &[]),
+            ("profile gene expression", 1, &["lit search profile gene expression"], &[]),
+            ("profiles Heart review", 2, &["nothing was sent", "lit profile Heart review"], &[]),
+        ]);
+
+        // What is printed for another program stays free of remarks.
+        assert_eq!(lit(s, &["profile", "set", "format", "bibtex"]).code, 0);
+        let a = lit(s, &["export", "pmid:11", "--offline"]);
+        assert!(a.result.starts_with("@article{") && a.text.contains("From your profile: format bibtex."), "{}", a.text);
+        assert!(lit(s, &["export", "pmid:11", "--as", "ris"]).text.starts_with("TY  - JOUR"));
+
+        // As data: the values that count, and where each came from.
+        let data = |args: &[&str]| -> serde_json::Value { serde_json::from_str(&lit(s, args).result).unwrap() };
+        let found = data(&["crispr", "--order", "newest", "--json", "--offline"]);
+        let of = |name: &str| found["profile"]["parameters"][name].clone();
+        assert_eq!(of("always"), serde_json::json!({ "value": "2015:2026[dp]", "from": "person" }));
+        assert_eq!(of("order"), serde_json::json!({ "value": "newest", "from": "typed" }));
+        assert_eq!(of("most"), serde_json::json!({ "value": 100, "from": "program" }));
+        assert!(of("services").is_null() && of("rounds").is_null(), "no service was asked, and nothing was chained");
+        assert_eq!(data(&["related", "pmid:11", "--keep", "1", "--json", "--offline"])["profile"]["parameters"]["keep"]["value"], 1);
+        assert_eq!(data(&["history", "--json"])["runs"].as_array().unwrap().len(), 2);
+        assert_eq!(data(&["profile", "--json"])["parameters"].as_array().unwrap().len(), 12);
+
+        // An earlier search is repeated as it was, whatever the profile says now.
+        let run = found["search"]["run"]["id"].to_string();
+        assert_eq!(lit(s, &["profile", "set", "always", "1990:2000[dp]"]).code, 0);
+        let again = lit(s, &["again", &run, "--offline"]);
+        assert!(again.text.contains("\"crispr, always 2015:2026[dp]\": 0 papers"), "{}", again.text);
+
+        // Every change says how to undo it, in words that a shell can take.
+        let saved = async || lib.db.profile(None).await.unwrap().unwrap().params;
+        let always = "\"Alzheimer's disease\"[ti] OR (crispr* AND 2015:2026[dp])";
+        assert_eq!(lit(s, &["profile", "set", "always", always]).code, 0);
+        let before = saved().await;
+        assert_eq!(before["always"], always);
+        for change in ["profile set always none", "profile set show 9", "profile copy Heart review to mine", "profile unset all"] {
+            let a = lit(s, &change.split(' ').collect::<Vec<_>>());
+            assert!(a.code == 0 && lib.db.profile(None).await.unwrap().is_none_or(|p| p.params != before), "{change}: {}", a.text);
+            for line in a.text.lines().filter_map(|l| l.strip_prefix("To undo: ").or(l.strip_prefix("    and: "))) {
+                assert_eq!(copied(s, line).code, 0, "{line}");
+            }
+            assert_eq!(saved().await, before, "{change}: {}", a.text);
+        }
+        assert_eq!(sent(&lib).await, Vec::<String>::new());
     });
 }
 

@@ -1,6 +1,8 @@
 // Tests of how the command line reads what was typed, included into the module `cli`.
 
 use super::*;
+use crate::library::services;
+use crate::net::Net;
 use clap::CommandFactory;
 
 fn read(s: &str) -> (Vec<String>, bool) {
@@ -33,6 +35,10 @@ fn words_that_are_no_command_are_searched_for() {
         ("--settings x.txt heart failure", "--settings x.txt search heart failure"),
         ("--in all heart failure", "search --in all heart failure"),
         ("projects", "project"),
+        ("profiles", "profiles"),
+        ("profile gene expression", "profile gene expression"),
+        ("--no-profile heart failure", "--no-profile search heart failure"),
+        ("chain reaction --follow 5", "chain reaction --follow 5"),
         ("set up", "setup"),
         ("5 fluorouracil", "search 5 fluorouracil"),
         ("status --json", "status --json"),
@@ -64,6 +70,8 @@ fn words_that_are_no_command_are_searched_for() {
         ("history of medicine", "search history of medicine"),
         ("help seeking", "search help seeking"),
         ("check valve", "search check valve"),
+        ("profiles of gene expression", "search profiles of gene expression"),
+        ("profle", "profile"),
     ] {
         let (is, noted) = read(typed);
         assert_eq!(is.join(" "), meant, "{typed}");
@@ -79,6 +87,8 @@ fn connecting_words_are_read_with_and_without_dashes() {
         ("remove 3 --from Heart review", "remove 3 from Heart review"),
         ("exclude 4 --in Heart --why wrong", "exclude 4 in Heart --why wrong"),
         ("tag 3 --as methods", "tag 3 as methods"),
+        ("profile set rounds 2 --for Heart review", "profile set rounds 2 for Heart review"),
+        ("profile copy mine --to Heart review", "profile copy mine to Heart review"),
         ("import refs.ris to Heart", "import refs.ris --to Heart"),
         ("read a.pdf b.pdf as 3 to Heart", "read a.pdf b.pdf --as 3 --to Heart"),
         ("chain 3 5 to Heart --back", "chain 3 5 --to Heart --back"),
@@ -112,6 +122,34 @@ fn papers_and_names_are_told_apart() {
     assert_eq!(v("3 5-7 to Heart failure in mice"), (vec!["3".into(), "5-7".into()], Some("Heart failure in mice".into())));
     assert_eq!(v("3 Heart review"), (vec!["3".into()], Some("Heart review".into())));
     assert_eq!(v("3 5"), (vec!["3".into(), "5".into()], None));
+}
+
+#[test]
+fn options_say_what_counts_without_them() {
+    let (all, mut own) = (Cli::command(), join([]).parameters());
+    for (command, option, parameter) in [
+        ("search", "services", "services"),
+        ("search", "order", "order"),
+        ("search", "most", "most"),
+        ("chain", "links", "links"),
+        ("chain", "both", "direction"),
+        ("chain", "rounds", "rounds"),
+        ("chain", "follow", "follow"),
+        ("chain", "keep", "keep"),
+        ("related", "keep", "keep"),
+        ("list", "show", "show"),
+        ("history", "show", "show"),
+        ("again", "abstracts", "abstracts"),
+        ("export", "format", "format"),
+    ] {
+        let value = &join([]).parameters().into_iter().find(|p| p.name == parameter).unwrap().value;
+        let option = all.find_subcommand(command).unwrap().get_arguments().find(|a| a.get_id() == option).unwrap();
+        let help = option.get_help().unwrap().to_string();
+        assert!(help.ends_with(&format!(" [default: from your profile, or {value}]")), "{command}: {help}");
+        own.retain(|p| p.name != parameter);
+    }
+    // For one search, what would always be asked for can simply be typed.
+    assert_eq!(own.iter().map(|p| p.name).collect::<Vec<_>>(), ["always"], "every other parameter has an option");
 }
 
 #[test]
