@@ -11,24 +11,26 @@ use std::collections::{BTreeSet, HashMap};
 
 /// Which service to believe for the facts a reference is built from: publishers' own records
 /// first, then the curated indexes, then the aggregators.
-const FOR_FACTS: [SourceId; 6] = [
+const FOR_FACTS: [SourceId; 7] = [
     SourceId::Crossref,
     SourceId::PubMed,
     SourceId::EuropePmc,
     SourceId::OpenAlex,
     SourceId::OpenLibrary,
     SourceId::Intake,
+    SourceId::File,
 ];
 
 /// Which service to believe for the abstract: the indexes hold it as published, an aggregator
 /// may have put it back together.
-const FOR_ABSTRACT: [SourceId; 6] = [
+const FOR_ABSTRACT: [SourceId; 7] = [
     SourceId::PubMed,
     SourceId::EuropePmc,
     SourceId::Crossref,
     SourceId::OpenAlex,
     SourceId::OpenLibrary,
     SourceId::Intake,
+    SourceId::File,
 ];
 
 /// One work in a pool, with everything known about it.
@@ -368,6 +370,8 @@ pub fn join(records: &[Record]) -> Work {
     first!(work, mark, "issue", issue, facts, Option::is_some);
     first!(work, mark, "pages", pages, facts, Option::is_some);
     first!(work, mark, "publisher", publisher, facts, Option::is_some);
+    first!(work, mark, "place", place, facts, Option::is_some);
+    first!(work, mark, "edition", edition, facts, Option::is_some);
     first!(work, mark, "language", language, facts, Option::is_some);
     first!(
         work,

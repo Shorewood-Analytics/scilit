@@ -15,6 +15,7 @@
 pub mod cli;
 pub mod engine;
 pub mod error;
+pub mod fulltext;
 pub mod ids;
 pub mod intent;
 pub mod merge;

@@ -278,6 +278,26 @@ pub enum CopyForm {
     Page,
 }
 
+impl CopyForm {
+    /// The word used in files and in the database.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf",
+            Self::Xml => "xml",
+            Self::Page => "page",
+        }
+    }
+
+    /// The form a word of [`CopyForm::word`] names.
+    #[must_use]
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::Pdf, Self::Xml, Self::Page]
+            .into_iter()
+            .find(|f| f.word() == word)
+    }
+}
+
 /// A subject heading that an indexer gave a work, from a controlled list such as the Medical
 /// Subject Headings (MeSH) of PubMed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +359,8 @@ pub enum SourceId {
     OpenLibrary,
     /// A file or a list that a person or an assistant handed in.
     Intake,
+    /// The paper itself: what its own file says, as fetched or handed in.
+    File,
 }
 
 impl SourceId {
@@ -352,6 +374,7 @@ impl SourceId {
             Self::OpenAlex => "OpenAlex",
             Self::OpenLibrary => "Open Library",
             Self::Intake => "Handed in",
+            Self::File => "The paper itself",
         }
     }
 
@@ -365,6 +388,7 @@ impl SourceId {
             Self::OpenAlex => "openalex",
             Self::OpenLibrary => "open-library",
             Self::Intake => "intake",
+            Self::File => "file",
         }
     }
 }
@@ -407,6 +431,12 @@ pub struct Work {
     /// The publisher.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher: Option<String>,
+    /// Where the publisher is, for a book: "New York".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// The edition of a book as a number: "5". Nothing for a first or only edition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edition: Option<String>,
     /// The language as a code of two or three letters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,

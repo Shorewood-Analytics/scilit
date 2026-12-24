@@ -28,6 +28,8 @@ reqwest = { version = "0.13.5", default-features = false, features = ["gzip", "h
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+# Names every kept file by its content, so the same file is kept once and a changed one is seen.
+sha2 = "0.11.3"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
 unicode-normalization = "0.1.26"

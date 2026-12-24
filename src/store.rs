@@ -16,9 +16,11 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// The version of the tables. A file with a newer version is left alone.
-const VERSION: i64 = 1;
+mod texts;
+pub use texts::LARGEST_FILE;
 
+/// The tables as the first version made them. They are never edited: a library that somebody
+/// already has is brought up to date by the steps that follow.
 const TABLES: &str = "
 CREATE TABLE works (
     id INTEGER PRIMARY KEY,
@@ -78,6 +80,84 @@ CREATE VIRTUAL TABLE works_text USING fts5 (
     title, authors, abstract, venue, tokenize = 'unicode61 remove_diacritics 2'
 );
 ";
+
+/// The second step: files that were fetched, the text read from them, references that came as
+/// text only, and what was sent to another program.
+///
+/// A text is kept paragraph by paragraph in `blocks`, and `passages` is the index of their
+/// words, so a search inside the texts can show the paragraph that holds the words. The index
+/// holds no copy of the text; the three triggers keep it in step.
+const TEXTS: &str = "
+CREATE TABLE files (
+    id INTEGER PRIMARY KEY,
+    work INTEGER NOT NULL REFERENCES works (id) ON DELETE CASCADE,
+    sha256 TEXT NOT NULL,
+    form TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    licence TEXT,
+    path TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL,
+    UNIQUE (work, sha256)
+) STRICT;
+CREATE TABLE texts (
+    id INTEGER PRIMARY KEY,
+    work INTEGER NOT NULL REFERENCES works (id) ON DELETE CASCADE,
+    file INTEGER REFERENCES files (id) ON DELETE SET NULL,
+    method TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    rest TEXT NOT NULL,
+    words INTEGER NOT NULL,
+    made_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX texts_work ON texts (work);
+CREATE TABLE blocks (
+    id INTEGER PRIMARY KEY,
+    text INTEGER NOT NULL REFERENCES texts (id) ON DELETE CASCADE,
+    no INTEGER NOT NULL,
+    part TEXT NOT NULL,
+    section TEXT NOT NULL,
+    page INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    UNIQUE (text, no)
+) STRICT;
+CREATE VIRTUAL TABLE passages USING fts5 (
+    body, section, content = 'blocks', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER blocks_added AFTER INSERT ON blocks BEGIN
+    INSERT INTO passages (rowid, body, section) VALUES (new.id, new.body, new.section);
+END;
+CREATE TRIGGER blocks_removed AFTER DELETE ON blocks BEGIN
+    INSERT INTO passages (passages, rowid, body, section) VALUES ('delete', old.id, old.body, old.section);
+END;
+CREATE TRIGGER blocks_changed AFTER UPDATE ON blocks BEGIN
+    INSERT INTO passages (passages, rowid, body, section) VALUES ('delete', old.id, old.body, old.section);
+    INSERT INTO passages (rowid, body, section) VALUES (new.id, new.body, new.section);
+END;
+CREATE TABLE loose (
+    work INTEGER NOT NULL REFERENCES works (id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    no INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    dst_key TEXT,
+    tried_at INTEGER,
+    PRIMARY KEY (work, source, no)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX loose_open ON loose (work) WHERE dst_key IS NULL;
+CREATE TABLE sent (
+    work INTEGER NOT NULL REFERENCES works (id) ON DELETE CASCADE,
+    place TEXT NOT NULL,
+    key TEXT NOT NULL,
+    version INTEGER,
+    sent_at INTEGER NOT NULL,
+    PRIMARY KEY (work, place)
+) STRICT, WITHOUT ROWID;
+";
+
+/// The steps that make the tables, in order. A new library takes all of them; one that exists
+/// takes those it has not had. Its version is the number of steps it has taken, and a file with
+/// a higher number than this program knows is left alone.
+const STEPS: [&str; 2] = [TABLES, TEXTS];
 
 /// Which list of a run a work stands in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -200,15 +280,15 @@ impl std::fmt::Debug for Store {
     }
 }
 
-fn failed(what: &'static str) -> impl Fn(rusqlite::Error) -> Error {
+pub(crate) fn failed(what: &'static str) -> impl Fn(rusqlite::Error) -> Error {
     move |e| Error::store(what, e)
 }
 
-fn json<T: Serialize>(value: &T) -> Result<String> {
+pub(crate) fn json<T: Serialize>(value: &T) -> Result<String> {
     serde_json::to_string(value).map_err(|e| Error::store("written", e))
 }
 
-fn seconds() -> i64 {
+pub(crate) fn seconds() -> i64 {
     i64::try_from(net::now_ms() / 1000).unwrap_or(i64::MAX)
 }
 
@@ -262,21 +342,27 @@ impl Store {
         let version: i64 = tx
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(&open)?;
-        match version {
-            0 => {
-                tx.execute_batch(TABLES).map_err(&open)?;
-                tx.pragma_update(None, "user_version", VERSION)
-                    .map_err(&open)?;
-            }
-            VERSION => {}
-            other => {
-                return Err(Error::store(
+        let taken = usize::try_from(version)
+            .ok()
+            .filter(|taken| *taken <= STEPS.len())
+            .ok_or_else(|| {
+                Error::store(
                     "opened",
                     format!(
-                        "it was written by a newer version of this program (tables of version {other})"
+                        "it was written by a newer version of this program (tables of version {version})"
                     ),
-                ));
-            }
+                )
+            })?;
+        for step in &STEPS[taken..] {
+            tx.execute_batch(step).map_err(&open)?;
+        }
+        if taken < STEPS.len() {
+            tx.pragma_update(
+                None,
+                "user_version",
+                i64::try_from(STEPS.len()).unwrap_or(i64::MAX),
+            )
+            .map_err(&open)?;
         }
         tx.commit().map_err(&open)?;
         Ok(Self {
@@ -291,7 +377,16 @@ impl Store {
         self.path.as_deref()
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
+    /// The folder for the files that belong to this library, beside its own file: for
+    /// `library.sqlite` it is `library.files`. Nothing for a library in memory.
+    #[must_use]
+    pub fn files_dir(&self) -> Option<PathBuf> {
+        self.path.as_ref().map(|p| p.with_extension("files"))
+    }
+
+    /// The connection, for the parts of the library that other modules of this crate keep:
+    /// each adds its own `impl Store` beside its code.
+    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -606,6 +701,26 @@ fn absorb(tx: &rusqlite::Transaction<'_>, from: i64, into: i64) -> Result<()> {
         .map_err(&write)?;
     tx.execute("UPDATE run_items SET work = ?2 WHERE work = ?1", both)
         .map_err(&write)?;
+    // A file that both had is kept once, and the texts read from the other copy go with it.
+    tx.execute(
+        "UPDATE texts SET file = (SELECT keep.id FROM files gone JOIN files keep ON keep.sha256 = gone.sha256 \
+         WHERE gone.id = texts.file AND keep.work = ?2) \
+         WHERE file IN (SELECT gone.id FROM files gone JOIN files keep ON keep.sha256 = gone.sha256 \
+         WHERE gone.work = ?1 AND keep.work = ?2)",
+        both,
+    )
+    .map_err(&write)?;
+    for table in ["files", "loose", "sent"] {
+        // What both had under the same key stays as `into` has it; the rest of `from` goes
+        // with the work when it is taken out below.
+        tx.execute(
+            &format!("UPDATE OR IGNORE {table} SET work = ?2 WHERE work = ?1"),
+            both,
+        )
+        .map_err(&write)?;
+    }
+    tx.execute("UPDATE texts SET work = ?2 WHERE work = ?1", both)
+        .map_err(&write)?;
     tx.execute(
         "UPDATE works SET added_at = min(added_at, (SELECT added_at FROM works WHERE id = ?1)) WHERE id = ?2",
         both,
@@ -751,6 +866,25 @@ fn put_one(tx: &rusqlite::Transaction<'_>, entry: &Entry) -> Result<i64> {
     )
     .map_err(&write)?;
     file(tx, id, &work, &entry.cites)?;
+    for r in &entry.records {
+        for (no, text) in r.loose.iter().enumerate() {
+            // A match found for a reference stands as long as its text does.
+            tx.execute(
+                "INSERT INTO loose (work, source, no, text) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (work, source, no) DO UPDATE SET \
+                 dst_key = CASE WHEN loose.text = excluded.text THEN loose.dst_key END, \
+                 tried_at = CASE WHEN loose.text = excluded.text THEN loose.tried_at END, \
+                 text = excluded.text",
+                params![
+                    id,
+                    r.source.word(),
+                    i64::try_from(no + 1).unwrap_or(i64::MAX),
+                    text
+                ],
+            )
+            .map_err(&write)?;
+        }
+    }
     Ok(id)
 }
 
@@ -1042,6 +1176,421 @@ mod tests {
         assert_eq!(store.counts().unwrap().works, 2);
     }
 
+    fn sample_text() -> crate::fulltext::FullText {
+        use crate::fulltext::{Block, FullText, Mention, Part, Reference};
+        FullText {
+            blocks: vec![
+                Block {
+                    part: Part::Heading,
+                    text: "Methods".into(),
+                    ..Block::default()
+                },
+                Block {
+                    section: "Methods".into(),
+                    page: 2,
+                    text: "Seventh graders were followed over two years of junior high school [1]."
+                        .into(),
+                    ..Block::default()
+                },
+                Block {
+                    part: Part::Table,
+                    section: "Results".into(),
+                    page: 3,
+                    text: "Group | Mean\nIncremental | 3.1".into(),
+                },
+            ],
+            mentions: vec![Mention {
+                block: 1,
+                start: 66,
+                end: 69,
+                reference: 1,
+                in_range: false,
+            }],
+            references: vec![Reference {
+                order: 1,
+                label: "1".into(),
+                text: "Dweck CS, Leggett EL. Psychol Rev. 1988;95:256-273.".into(),
+                ..Reference::default()
+            }],
+            pages: 18,
+            problems: vec!["Page 9 holds only a picture.".into()],
+        }
+    }
+
+    #[test]
+    fn a_library_of_the_first_version_is_brought_up_to_date_and_keeps_what_it_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "scilit-steps-{}-{}",
+            std::process::id(),
+            net::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.sqlite");
+        {
+            // A library as the first version made it.
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(TABLES).unwrap();
+            db.pragma_update(None, "user_version", 1).unwrap();
+            db.execute(
+                "INSERT INTO works (title, kind, title_key, first_family, json, added_at, updated_at) \
+                 VALUES ('An old work', 'article', 'an old work', 'example', '{\"title\":\"An old work\"}', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.counts().unwrap().works, 1);
+        let version: i64 = store
+            .db()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(usize::try_from(version).unwrap(), STEPS.len());
+        // The new tables are there and work.
+        let id = store.put_text(
+            1,
+            None,
+            crate::fulltext::Method::PdfText,
+            &crate::fulltext::ReadBy::default(),
+            &sample_text(),
+        );
+        assert!(id.is_ok(), "{id:?}");
+        drop(store);
+        // Opened again, nothing is done twice.
+        let again = Store::open(&path).unwrap();
+        assert_eq!(again.texts(1).unwrap().len(), 1);
+        drop(again);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_text_comes_back_as_it_was_kept_and_its_paragraphs_are_found() {
+        use crate::fulltext::{Method, ReadBy};
+        let store = Store::in_memory().unwrap();
+        let work = store
+            .put(&[&entry(SourceId::OpenAlex, Some("10.1/a"), TITLE, &[])])
+            .unwrap()[0];
+        assert!(!store.has_text(work).unwrap());
+        let by = ReadBy {
+            by: "scilit".into(),
+            ..ReadBy::default()
+        };
+        let text = sample_text();
+        store
+            .put_text(work, None, Method::PdfText, &by, &text)
+            .unwrap();
+        assert!(store.has_text(work).unwrap());
+        let kept = store.texts(work).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text, text);
+        assert_eq!((kept[0].method, &kept[0].by), (Method::PdfText, &by));
+
+        // Words are found in the paragraph that holds them, whatever their case or accents.
+        let found = store.find_passages("SEVENTH gradérs", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (
+                found[0].work,
+                found[0].block,
+                found[0].page,
+                found[0].section.as_str()
+            ),
+            (work, 1, 2, "Methods")
+        );
+        assert_eq!(
+            store.find_passages("incremental mean", 10).unwrap().len(),
+            1
+        );
+        assert_eq!(store.find_passages("seventh nothing", 10).unwrap(), []);
+        assert_eq!(store.find_passages("\" OR *", 10).unwrap(), []);
+    }
+
+    #[test]
+    fn a_reading_made_the_same_way_replaces_the_earlier_one_and_texts_go_with_their_work() {
+        use crate::fulltext::{Method, ReadBy};
+        let store = Store::in_memory().unwrap();
+        let work = store
+            .put(&[&entry(SourceId::OpenAlex, Some("10.1/a"), TITLE, &[])])
+            .unwrap()[0];
+        let by = ReadBy {
+            by: "scilit".into(),
+            ..ReadBy::default()
+        };
+        let text = sample_text();
+        store
+            .put_text(work, None, Method::PdfText, &by, &text)
+            .unwrap();
+
+        // The same kind of reading again takes the place of the first; another kind stays
+        // beside it, and the publisher's XML comes first.
+        let mut better = text.clone();
+        better.blocks[1].text = "Eighth graders were followed.".into();
+        store
+            .put_text(work, None, Method::PdfText, &by, &better)
+            .unwrap();
+        assert_eq!(store.find_passages("seventh graders", 10).unwrap(), []);
+        assert_eq!(store.find_passages("eighth graders", 10).unwrap().len(), 1);
+        store
+            .put_text(work, None, Method::Jats, &by, &text)
+            .unwrap();
+        let page = ReadBy {
+            by: "a model".into(),
+            page: Some(3),
+            ..ReadBy::default()
+        };
+        store
+            .put_text(work, None, Method::VisionModel, &page, &text)
+            .unwrap();
+        store
+            .put_text(
+                work,
+                None,
+                Method::VisionModel,
+                &ReadBy {
+                    page: Some(4),
+                    ..page.clone()
+                },
+                &text,
+            )
+            .unwrap();
+        store
+            .put_text(work, None, Method::VisionModel, &page, &better)
+            .unwrap();
+        let kept = store.texts(work).unwrap();
+        assert_eq!(
+            kept.iter()
+                .map(|r| (r.method, r.by.page))
+                .collect::<Vec<_>>(),
+            [
+                (Method::Jats, None),
+                (Method::PdfText, None),
+                (Method::VisionModel, Some(3)),
+                (Method::VisionModel, Some(4)),
+            ]
+        );
+        assert_eq!(kept[2].text, better);
+
+        // A text of a work that is not there is refused, and when a work goes its texts go too,
+        // also out of the index of words.
+        assert!(
+            store
+                .put_text(work + 99, None, Method::Jats, &by, &text)
+                .is_err()
+        );
+        store
+            .db()
+            .execute("DELETE FROM works WHERE id = ?1", params![work])
+            .unwrap();
+        assert_eq!(store.texts(work).unwrap(), []);
+        assert_eq!(store.find_passages("graders", 10).unwrap(), []);
+        let left: i64 = store
+            .db()
+            .query_row("SELECT count(*) FROM blocks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+        let index: String = store
+            .db()
+            .query_row(
+                "INSERT INTO passages (passages) VALUES ('integrity-check') RETURNING 'sound'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| e.to_string());
+        assert_eq!(index, "sound");
+    }
+
+    #[test]
+    fn a_file_is_kept_once_beside_the_library_and_a_changed_one_is_noticed() {
+        let dir = std::env::temp_dir().join(format!(
+            "scilit-files-{}-{}",
+            std::process::id(),
+            net::now_ms()
+        ));
+        let path = dir.join("library.sqlite");
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.files_dir(), Some(dir.join("library.files")));
+        let work = store
+            .put(&[&entry(SourceId::OpenAlex, Some("10.1/a"), TITLE, &[])])
+            .unwrap()[0];
+        let bytes = b"<article>the publisher's XML</article>";
+        let kept = store
+            .put_file(work, bytes, crate::model::CopyForm::Xml, "", Some("cc-by"))
+            .unwrap();
+        assert_eq!(
+            kept.sha256,
+            "c62a8b19d7bf695e5f11e6de16a036ba3e14ac4f78e7fc12a565cb2fdb70f11e"
+        );
+        let file = kept.path.clone().unwrap();
+        assert!(file.starts_with(dir.join("library.files")) && file.is_file());
+        assert_eq!(file.extension().unwrap(), "xml");
+        assert_eq!(store.file_bytes(&kept).unwrap(), bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode =
+                |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&file), 0o600);
+            assert_eq!(mode(file.parent().unwrap()), 0o700);
+        }
+        // The same bytes again: one line, and the address is filled in when it was not known.
+        let again = store
+            .put_file(
+                work,
+                bytes,
+                crate::model::CopyForm::Xml,
+                "https://example.org/a.xml",
+                None,
+            )
+            .unwrap();
+        assert_eq!(again.id, kept.id);
+        assert_eq!(again.url, "https://example.org/a.xml");
+        assert_eq!(again.licence.as_deref(), Some("cc-by"));
+        assert_eq!(store.files(work).unwrap().len(), 1);
+        // Refused: nothing, too much, a work that is not there.
+        assert!(
+            store
+                .put_file(work, b"", crate::model::CopyForm::Pdf, "", None)
+                .is_err()
+        );
+        assert!(
+            store
+                .put_file(work + 99, b"x", crate::model::CopyForm::Pdf, "", None)
+                .is_err()
+        );
+        // A file that somebody changed is not handed on as the one that was kept.
+        std::fs::write(&file, b"something else").unwrap();
+        let e = store.file_bytes(&kept).unwrap_err().to_string();
+        assert!(e.contains("have changed"), "{e}");
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_texts_and_loose_references_go_along_when_two_works_become_one() {
+        use crate::fulltext::{Method, ReadBy};
+        let store = Store::in_memory().unwrap();
+        let ids = |doi: Option<&str>, pmid: Option<&str>| Ids {
+            doi: doi.map(str::to_owned),
+            pmid: pmid.map(str::to_owned),
+            ..Ids::default()
+        };
+        let mut by_doi = told(SourceId::Crossref, ids(Some("10.1/a"), None), TITLE, &[]);
+        by_doi.records[0].loose = vec!["Dweck CS. Mindset. 2006.".into()];
+        let first = store.put(&[&by_doi]).unwrap()[0];
+        let mut by_pmid = told(
+            SourceId::PubMed,
+            ids(None, Some("111")),
+            "Theories implicites de l'intelligence",
+            &[],
+        );
+        by_pmid.records[0].loose = vec!["A reference only PubMed gave.".into()];
+        let second = store.put(&[&by_pmid]).unwrap()[0];
+        let same = b"the same file";
+        store
+            .put_file(first, same, crate::model::CopyForm::Pdf, "", None)
+            .unwrap();
+        let twin = store
+            .put_file(second, same, crate::model::CopyForm::Pdf, "", None)
+            .unwrap();
+        let other = store
+            .put_file(
+                second,
+                b"another file",
+                crate::model::CopyForm::Xml,
+                "",
+                None,
+            )
+            .unwrap();
+        store
+            .put_text(
+                second,
+                Some(twin.id),
+                Method::PdfText,
+                &ReadBy::default(),
+                &sample_text(),
+            )
+            .unwrap();
+        store
+            .put_text(
+                second,
+                Some(other.id),
+                Method::Jats,
+                &ReadBy::default(),
+                &sample_text(),
+            )
+            .unwrap();
+        store
+            .db()
+            .execute(
+                "INSERT INTO sent (work, place, key, sent_at) VALUES (?1, 'zotero:local', 'ABCD2345', 1)",
+                params![second],
+            )
+            .unwrap();
+
+        let joined = store
+            .put(&[&told(
+                SourceId::EuropePmc,
+                ids(Some("10.1/a"), Some("111")),
+                TITLE,
+                &[],
+            )])
+            .unwrap()[0];
+        assert_eq!(joined, first);
+        let files = store.files(first).unwrap();
+        assert_eq!(files.len(), 2, "the file both had is kept once");
+        let texts = store.texts(first).unwrap();
+        assert_eq!(texts.len(), 2);
+        let kept: Vec<i64> = files.iter().map(|f| f.id).collect();
+        assert!(
+            texts
+                .iter()
+                .all(|t| t.file.is_some_and(|f| kept.contains(&f))),
+            "each text still names the file it was read from: {texts:?} {files:?}"
+        );
+        let db = store.db();
+        let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT count(*) FROM loose"), 2);
+        assert_eq!(count("SELECT count(DISTINCT work) FROM loose"), 1);
+        assert_eq!(count("SELECT count(*) FROM sent"), 1);
+        assert_eq!(count("SELECT count(*) FROM files"), 2);
+        assert_eq!(count("SELECT count(*) FROM texts"), 2);
+    }
+
+    #[test]
+    fn a_match_found_for_a_reference_stands_as_long_as_its_text_does() {
+        let store = Store::in_memory().unwrap();
+        let mut e = entry(SourceId::Crossref, Some("10.1/a"), TITLE, &[]);
+        e.records[0].loose = vec!["First reference.".into(), "Second reference.".into()];
+        let work = store.put(&[&e]).unwrap()[0];
+        store
+            .db()
+            .execute(
+                "UPDATE loose SET dst_key = 'doi:10.1/found', tried_at = 5 WHERE work = ?1",
+                params![work],
+            )
+            .unwrap();
+        e.records[0].loose[1] = "Second reference, corrected.".into();
+        store.put(&[&e]).unwrap();
+        let db = store.db();
+        let rows: Vec<(i64, String, Option<String>)> = db
+            .prepare("SELECT no, text, dst_key FROM loose ORDER BY no")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (
+                    1,
+                    "First reference.".to_owned(),
+                    Some("doi:10.1/found".to_owned())
+                ),
+                (2, "Second reference, corrected.".to_owned(), None),
+            ]
+        );
+    }
+
     #[test]
     fn a_work_that_nothing_describes_is_refused() {
         let store = Store::in_memory().unwrap();
@@ -1062,7 +1611,19 @@ mod tests {
             .unwrap();
         tables.sort();
         // When this fails, a table was added: move its rows in `absorb`, then name it here.
-        assert_eq!(tables, ["cites", "records", "run_items", "work_ids"]);
+        assert_eq!(
+            tables,
+            [
+                "cites",
+                "files",
+                "loose",
+                "records",
+                "run_items",
+                "sent",
+                "texts",
+                "work_ids"
+            ]
+        );
     }
 
     #[test]
