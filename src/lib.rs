@@ -1222,20 +1222,21 @@ pub mod text {
             }
             split_chunk(&f, &mut parts);
             let first = pos;
+            let capitals = !shouting && raw.is_ascii();
+            let mut owner = "";
             for p in &parts {
                 let w = &f[p.start..p.end];
                 if p.possessive {
                     // "alzheimer's" also answers to "alzheimers".
-                    let before = &f[..p.start - 1];
-                    let base = &before[before.rfind(|c: char| !c.is_alphanumeric()).map_or(0, |i| i + 1)..];
                     buf.clear();
-                    buf.push_str(base);
+                    buf.extend(owner.chars().filter(|c| *c != ','));
                     buf.push('s');
                     if buf.len() <= MAX_TOKEN {
                         emit(pos - 1, &buf);
                     }
                     continue;
                 }
+                owner = w;
                 if w.len() <= MAX_TOKEN {
                     if w.contains(',') {
                         buf.clear();
@@ -1250,7 +1251,7 @@ pub mod text {
                         buf.push('+');
                         emit(pos, &buf);
                     }
-                    if !shouting && raw.is_ascii() && (2..=8).contains(&w.len()) {
+                    if capitals && (2..=8).contains(&w.len()) {
                         let kept = &raw[p.start..p.end];
                         if kept.bytes().all(|b| b.is_ascii_uppercase()) {
                             buf.clear();
@@ -1273,7 +1274,7 @@ pub mod text {
                     buf.push('+');
                     emit(first + at, &buf);
                 }
-                if !shouting && raw.is_ascii() {
+                if capitals {
                     buf.clear();
                     buf.push('^');
                     group.iter().for_each(|p| buf.push_str(&raw[p.start..p.end]));
@@ -1387,6 +1388,13 @@ pub mod text {
             // Keep the number of combinations small; the plain reading always stays.
             let room = 24 / forms.len().max(1);
             options.truncate(room.max(1));
+            if let [only] = &options[..] {
+                let last = only.len() - 1;
+                for f in &mut forms {
+                    f.extend(only.iter().enumerate().map(|(i, w)| Piece { text: w.clone(), prefix: prefix && i == last }));
+                }
+                continue;
+            }
             forms = forms
                 .iter()
                 .flat_map(|head| {
@@ -2098,6 +2106,76 @@ pub mod bio {
         matches!(id, "T47D" | "S100P" | "S100G" | "C57L" | "N87K")
     }
 
+    /// The words before a number that one of the patterns above allows, in lower case and without the sign at their end.
+    static BEFORE_NUMBER: LazyLock<Vec<&str>> = LazyLock::new(|| {
+        "ala arg asn asp cys gln glu gly his ile leu lys met phe pro ser thr trp tyr val sec ter stop delta c g m n r \
+         isrctn actrn pdb id ids code codes entry accession orpha orphanet mim omim no number"
+            .split(' ')
+            .collect()
+    });
+
+    /// The parts of a text in which an entity can stand, as bytes from and to. Every pattern needs a number, and most
+    /// numbers in an abstract are plain ones such as "12.5%". Running all patterns over all of the text would take half
+    /// of the time of building an index.
+    fn places(text: &str) -> Vec<(usize, usize)> {
+        const AROUND: usize = 60;
+        let b = text.as_bytes();
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while let Some(n) = b[i..].iter().position(u8::is_ascii_digit) {
+            let start = i + n;
+            let end = start + b[start..].iter().take_while(|c| c.is_ascii_digit()).count();
+            i = end;
+            let far = (end + AROUND..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(text.len());
+            let done = out.last().map_or(0, |l| l.1);
+            if far <= done || !(can_follow(&text[..start]) || base_change(&text[end..])) {
+                continue;
+            }
+            let to = text[far..].find(char::is_whitespace).map_or(text.len(), |n| far + n);
+            let near = (0..=start.saturating_sub(AROUND)).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0).max(done);
+            let from = done + text[done..near].rfind(char::is_whitespace).unwrap_or(0);
+            match out.last_mut() {
+                Some(l) if from <= l.1 => l.1 = to,
+                _ => out.push((from, to)),
+            }
+        }
+        out
+    }
+
+    /// Whether a number after this text can belong to an entity.
+    fn can_follow(before: &str) -> bool {
+        let Some(last) = before.chars().next_back() else { return false };
+        if last.is_alphabetic() || matches!(last, '_' | '*' | '∆') {
+            return true;
+        }
+        let rest = before[..before.len() - last.len_utf8()]
+            .trim_end_matches(|c: char| matches!(c, '#' | '*' | '+' | '%' | ':' | '.') || c.is_whitespace());
+        if last.is_ascii_digit() || rest.len() + 4 < before.len() {
+            return false;
+        }
+        if rest.ends_with(['*', '∆', 'Δ']) || last == ':' {
+            return true;
+        }
+        let word =
+            &rest[rest.rfind(|c: char| !c.is_ascii_alphabetic()).map_or(0, |i| i + rest[i..].chars().next().map_or(1, char::len_utf8))..];
+        // "E-MTAB-1234"
+        let array = last == '-' && word.len() == 4 && rest[..rest.len() - 4].ends_with("E-");
+        array || BEFORE_NUMBER.iter().any(|w| w.eq_ignore_ascii_case(word))
+    }
+
+    /// Whether the text after a number goes on like "76A>T", also with an intron position and spaces.
+    fn base_change(after: &str) -> bool {
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        let after = match after.strip_prefix(['+', '-']) {
+            Some(s) if digits(s) > 0 => &s[digits(s)..],
+            _ => after,
+        };
+        let after = after.strip_prefix(char::is_whitespace).unwrap_or(after);
+        let Some(after) = after.strip_prefix(['A', 'C', 'G', 'T']) else { return false };
+        let after = after.strip_prefix(char::is_whitespace).unwrap_or(after);
+        after.starts_with(['>', '→', '-'])
+    }
+
     /// Finds every entity in a text.
     ///
     /// ```
@@ -2106,12 +2184,18 @@ pub mod bio {
     /// assert_eq!(m.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["R158C", "rs7412", "GSE12345"]);
     /// ```
     pub fn scan(text: &str) -> Vec<Mention> {
-        let mut out: Vec<Mention> = Vec::new();
-        if !text.bytes().any(|b| b.is_ascii_digit()) {
-            return out;
+        let mut out = Vec::new();
+        for (from, to) in places(text) {
+            scan_all(&text[from..to], from, &mut out);
         }
+        out
+    }
+
+    /// Finds every entity in a part of a text that begins at byte `at`.
+    fn scan_all(text: &str, at: usize, kept: &mut Vec<Mention>) {
+        let mut out: Vec<Mention> = Vec::new();
         let mut add = |kind: Kind, id: String, m: regex::Match| {
-            out.push(Mention { kind, id, start: m.start(), end: m.end() });
+            out.push(Mention { kind, id, start: at + m.start(), end: at + m.end() });
         };
         let ends_cleanly = |end: usize| !text[end..].starts_with(|c: char| c.is_alphanumeric());
         for c in PROTEIN_LONG.captures_iter(text) {
@@ -2201,13 +2285,11 @@ pub mod bio {
         }
         out.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
         // The same stretch of text can fit two patterns; keep the longest reading.
-        let mut kept: Vec<Mention> = Vec::with_capacity(out.len());
         for m in out {
             if kept.last().is_none_or(|k| m.start >= k.end) {
                 kept.push(m);
             }
         }
-        kept
     }
 
     fn dna_form(c: &regex::Captures) -> String {
@@ -2241,8 +2323,10 @@ pub mod bio {
             v.push(id);
         }
         // Older mitochondrial papers write m.3243A>G as "A3243G", which also reads as a protein change.
-        for c in BASE_LEGACY.captures_iter(text) {
-            v.push(format!("{}{}>{}", &c[2], &c[1], &c[3]).to_lowercase());
+        for (from, to) in places(text) {
+            for c in BASE_LEGACY.captures_iter(&text[from..to]) {
+                v.push(format!("{}{}>{}", &c[2], &c[1], &c[3]).to_lowercase());
+            }
         }
         v.sort();
         v.dedup();
@@ -2417,6 +2501,11 @@ pub mod bio {
             }
             Some(out)
         }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        include!("../tests/inside/bio.rs");
     }
 }
 
@@ -3818,6 +3907,7 @@ pub mod refs {
     }
 
     impl Certainty {
+        #[cfg(feature = "native")]
         pub(crate) fn from_code(n: i16) -> Certainty {
             use Certainty::*;
             [Given, Confirmed, Exact, Place, VolumeDiffers].get(n as usize).copied().unwrap_or(Probable)
@@ -4670,6 +4760,8 @@ pub mod query {
                 })
                 .collect();
             let find = |from: usize, what: char| c[from..].iter().position(|x| *x == what).map(|i| from + i);
+            // No tag and no name in brackets is longer than this.
+            const NEAR: usize = 200;
             let mut i = 0;
             while i < c.len() {
                 match c[i] {
@@ -4704,7 +4796,8 @@ pub mod query {
                         i = if c.get(end) == Some(&'"') { end + 1 } else { end };
                     }
                     '[' => {
-                        let closed = find(i, ']').filter(|e| !c[i + 1..*e].contains(&'['));
+                        let closed = c[i..].iter().take(NEAR).position(|x| *x == ']').map(|n| i + n);
+                        let closed = closed.filter(|e| !c[i + 1..*e].contains(&'['));
                         let end = closed.unwrap_or_else(|| {
                             let stop = |x: &char| x.is_whitespace() || matches!(x, '(' | ')' | '"' | '[');
                             c[i + 1..].iter().position(stop).map_or(c.len(), |n| i + 1 + n)
@@ -4772,10 +4865,12 @@ pub mod query {
             let is_op = |w: &[char]| matches!(w.iter().collect::<String>().to_ascii_uppercase().as_str(), "AND" | "OR" | "NOT");
             while i < c.len() {
                 match c[i] {
+                    // Older DOIs end in "3.0.CO;2-2".
+                    ';' if c[i + 1..].starts_with(&['2', '-']) && c[start..i].windows(3).any(|w| w == ['1', '0', '.']) => i += 1,
                     ch if ch.is_whitespace() || matches!(ch, '"' | ')' | ';' | '|' | '[') => break,
                     // "p.(Arg158Cys)", "poly(A)", "S0140-6736(20)30183-5" stay whole; "NOT(review)" does not.
                     '(' => {
-                        let close = c[i..].iter().position(|x| *x == ')' || x.is_whitespace()).map(|n| i + n);
+                        let close = c[i..].iter().take(200).position(|x| *x == ')' || x.is_whitespace()).map(|n| i + n);
                         match close {
                             Some(e) if c[e] == ')' && !is_op(&c[start..i]) => i = e + 1,
                             _ => break,
@@ -4791,7 +4886,7 @@ pub mod query {
             let i = i.max(start + 1).min(c.len());
             let w: String = c[start..i].iter().collect();
             let w = w.trim_end_matches(';').to_owned();
-            let tok = match w.to_ascii_uppercase().as_str() {
+            let tok = match w.trim_end_matches(',').to_ascii_uppercase().as_str() {
                 "AND" | "&" | "&&" => Tok::And,
                 "OR" => Tok::Or,
                 "NOT" => Tok::Not,
@@ -4945,8 +5040,16 @@ pub mod query {
                     let from = if from == words.len() { 0 } else { from };
                     let dates = self.dates(&words[from..].join(" "), f);
                     let head = self.plain_run(&words[..from]);
-                    if head == Node::And(Vec::new()) { dates } else { join(head, dates, true) }
+                    let none = Node::And(Vec::new());
+                    if head == none {
+                        dates
+                    } else if dates == none {
+                        head
+                    } else {
+                        join(head, dates, true)
+                    }
                 }
+                Some((Field::Any, None)) => self.plain_run(&words),
                 Some((f, near)) => {
                     if words.len() > 1 && f.is_text() && near.is_none() {
                         self.note(
@@ -5012,7 +5115,7 @@ pub mod query {
                 if w == ":" {
                     continue;
                 }
-                let name = w.strip_prefix('#').filter(|n| !n.is_empty());
+                let name = w.strip_prefix('#').map(|n| n.trim_end_matches([',', '.', '_'])).filter(|n| n.contains(char::is_alphanumeric));
                 if let Some(n) = name {
                     flush(&mut run, &mut out);
                     out.push(Node::Term(Term { field: Field::Concept, text: n.replace('_', " "), quoted: false, near: None }));
@@ -5021,7 +5124,7 @@ pub mod query {
                 {
                     flush(&mut run, &mut out);
                     out.push(id_term(w));
-                } else {
+                } else if w.contains(char::is_alphanumeric) {
                     run.push(w.trim_end_matches(','));
                 }
             }
@@ -5850,7 +5953,9 @@ pub mod query {
                 }
             }
             Node::Term(t) => {
-                let words = if t.quoted || t.near.is_some() { quote(&t.text) } else { t.text.clone() };
+                let odd = |c: char| !(c.is_alphanumeric() || matches!(c, ' ' | '-' | '+'));
+                let quoted = t.quoted || t.near.is_some() || t.field == Field::Concept && t.text.contains(odd);
+                let words = if quoted { quote(&t.text) } else { t.text.clone() };
                 s.push_str(&words);
                 match (t.field, t.near) {
                     (Field::Any, None) => {}
@@ -7927,11 +8032,19 @@ pub mod export {
 
     fn tex(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
+        // One brace too many or too few would spoil every entry after this one.
+        let mut open = 0;
         for c in text::open_raised(s, false).chars() {
             match c {
-                text::UP => out.push_str("\\textsuperscript{"),
-                text::DOWN => out.push_str("\\textsubscript{"),
-                text::END => out.push('}'),
+                text::UP | text::DOWN => {
+                    out.push_str(if c == text::UP { "\\textsuperscript{" } else { "\\textsubscript{" });
+                    open += 1;
+                }
+                text::END if open == 0 => {}
+                text::END => {
+                    out.push('}');
+                    open -= 1;
+                }
                 '&' | '%' | '$' | '#' | '_' => {
                     out.push('\\');
                     out.push(c);
@@ -7943,6 +8056,7 @@ pub mod export {
                 c => out.push(c),
             }
         }
+        out.extend(std::iter::repeat_n('}', open));
         out
     }
 
@@ -8515,9 +8629,11 @@ pub mod export {
     fn read_bibtex(s: &str) -> Imported {
         let mut out = Imported { format: "BibTeX", ..Default::default() };
         let mut b = Bib { s: s.as_bytes(), at: 0, macros: HashMap::new() };
+        let (mut line, mut counted, mut endless) = (1, 0, 0);
         while let Some(i) = s.as_bytes()[b.at..].iter().position(|c| *c == b'@') {
             let start = b.at + i;
-            let line = s.as_bytes()[..start].iter().filter(|c| **c == b'\n').count() + 1;
+            line += s.as_bytes()[counted..start].iter().filter(|c| **c == b'\n').count();
+            counted = start;
             b.at = start + 1;
             let kind = b.name();
             b.space();
@@ -8557,6 +8673,12 @@ pub mod export {
             let w = from_bibtex(&kind, &fields);
             if !closed {
                 out.skipped.push(format!("The entry on line {line} is not closed properly; some of its fields may be missing."));
+                // Each of these was read to the end of the file. A file made of nothing else would take hours.
+                endless += usize::from(b.at >= s.len());
+                if endless == 100 {
+                    out.skipped.push(format!("Too many entries are not closed properly, so reading stopped at line {line}."));
+                    break;
+                }
                 b.at = start + 1;
             }
             if w.title.is_empty() && w.ids.is_empty() {
@@ -8810,9 +8932,13 @@ pub mod xml {
         pub const SLIM: Keep = Keep { affiliations: false, reference_text: false, grants: false };
     }
 
+    /// Articles nest their elements some thirty deep. A file made to do harm could use up the stack and end the program.
+    const DEEPEST: u32 = 200;
+
     struct Cursor<'a> {
         r: Reader<&'a [u8]>,
         what: &'static str,
+        depth: u32,
         /// Latest day on which a record read so far was revised.
         newest: Date,
     }
@@ -8835,7 +8961,7 @@ pub mod xml {
         fn new(s: &'a str, what: &'static str) -> Cursor<'a> {
             let mut r = Reader::from_str(s);
             r.config_mut().expand_empty_elements = true;
-            Cursor { r, what, newest: Date::default() }
+            Cursor { r, what, depth: 0, newest: Date::default() }
         }
 
         fn broken(&self, message: impl std::fmt::Display) -> Error {
@@ -8843,7 +8969,14 @@ pub mod xml {
         }
 
         fn next(&mut self) -> Result<Event<'a>> {
-            self.r.read_event().map_err(|e| self.broken(e))
+            let e = self.r.read_event().map_err(|e| self.broken(e))?;
+            match e {
+                Event::Start(_) if self.depth == DEEPEST => return Err(self.broken("its elements are nested too deeply")),
+                Event::Start(_) => self.depth += 1,
+                Event::End(_) => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+            Ok(e)
         }
 
         /// Visits each child of the element just opened. The visitor reads a child to its end and returns true, or
@@ -10852,6 +10985,8 @@ pub mod net {
     pub struct Net {
         inner: Arc<Inner>,
         offline: bool,
+        /// Milliseconds to spend on one request that is refused for coming too fast.
+        patience: u64,
     }
 
     impl fmt::Debug for Net {
@@ -11087,15 +11222,19 @@ pub mod net {
                 held: Mutex::default(),
                 build: Mutex::default(),
             };
-            Ok(Net { inner: Arc::new(inner), offline })
+            Ok(Net { inner: Arc::new(inner), offline, patience: LONGEST_HELD })
         }
         /// A copy that refuses every request.
         pub fn offline(&self) -> Net {
-            Net { inner: self.inner.clone(), offline: true }
+            Net { offline: true, ..self.clone() }
         }
         /// A copy that may send, for a person who has said so.
         pub fn online(&self) -> Net {
-            Net { inner: self.inner.clone(), offline: false }
+            Net { offline: false, ..self.clone() }
+        }
+        /// A copy that soon gives up when a service refuses, for what can also be asked for later.
+        pub fn hurried(&self) -> Net {
+            Net { patience: 5_000, ..self.clone() }
         }
         pub fn is_offline(&self) -> bool {
             self.offline
@@ -11172,7 +11311,7 @@ pub mod net {
                             let ms = asked.map_or(2_000 << held.times.min(4), |a| a.max(500) * u64::from(1 + held.times / 3));
                             held.times += 1;
                             held.milliseconds += ms;
-                            let enough = held.times > 1 && held.milliseconds > LONGEST_HELD;
+                            let enough = held.times > 1 && held.milliseconds > self.patience;
                             if enough || ask.tries.is_some_and(|t| held.times >= t) {
                                 return Err(e);
                             }
@@ -14182,7 +14321,7 @@ pub mod index {
 
     /// The rules for cutting text into words and records into keys. Whoever changes them changes this name, and an
     /// index made under another name is built again.
-    const RULES: &str = "litgraph_2";
+    const RULES: &str = "litgraph_3";
     /// More words than this for one `*` cannot be looked at together. The search then says so.
     const MOST_ENDINGS: usize = 50_000;
 
@@ -16331,29 +16470,36 @@ CREATE VIEW lit.paper AS
                 read
             };
             let v = version(facts.newest, file_number(name));
+            // No statement here leaves it to PostgreSQL's estimates whether a large table is read through its index or
+            // from end to end: "stage" and "kept" are small, and the large tables are only asked for the numbers in them.
             t.batch_execute(
                 "SELECT pg_advisory_xact_lock_shared(7117002);
                  ANALYZE stage (id, doi, pmcid, title_hash);
-                 DELETE FROM stage a USING stage b WHERE a.id = b.id AND a.nr < b.nr",
+                 DELETE FROM stage a USING stage b WHERE a.id = b.id AND a.nr < b.nr;
+                 ALTER TABLE stage ADD PRIMARY KEY (id);
+                 CREATE TEMP TABLE kept (id int4 PRIMARY KEY) ON COMMIT DROP",
             )
             .await
             .map_err(fail)?;
             let sql = format!(
-                "INSERT INTO lit.work AS w (id, flags, published, version, kind, sources, title_hash, pmcid, doi, title, journal, authors, body)
-                 SELECT s.id, s.flags, s.published, $1, s.kind, s.sources, s.title_hash, s.pmcid, s.doi, s.title, s.journal, s.authors, s.body
-                 FROM stage s LEFT JOIN lit.removed r ON r.pmid = s.id WHERE r.version IS NULL OR r.version < $1 ORDER BY s.id
-                 ON CONFLICT (id) DO UPDATE SET {REPLACE}
-                 WHERE (w.version < excluded.version OR $2 AND w.version = excluded.version) AND w.sources = 1"
+                "WITH k AS (
+                     INSERT INTO lit.work AS w (id, flags, published, version, kind, sources, title_hash, pmcid, doi, title, journal, authors, body)
+                     SELECT s.id, s.flags, s.published, $1, s.kind, s.sources, s.title_hash, s.pmcid, s.doi, s.title, s.journal, s.authors, s.body
+                     FROM stage s LEFT JOIN lit.removed r ON r.pmid = s.id WHERE r.version IS NULL OR r.version < $1 ORDER BY s.id
+                     ON CONFLICT (id) DO UPDATE SET {REPLACE}
+                     WHERE (w.version < excluded.version OR $2 AND w.version = excluded.version) AND w.sources = 1 RETURNING w.id)
+                 INSERT INTO kept SELECT id FROM k"
             );
             n.kept = t.execute(&sql, &[&v, &again]).await.map_err(fail)? as usize;
             n.kept += complete(&t, v, again).await?;
             t.execute(
                 "INSERT INTO lit.cites AS k (work_id, cited, sources)
-                 SELECT s.id, s.cited, array_fill(1::int2, ARRAY[cardinality(s.cited)]) FROM stage s JOIN lit.work w ON w.id = s.id
-                 WHERE w.version = $1 AND (s.cited <> '{}' OR EXISTS (SELECT FROM lit.cites c WHERE c.work_id = s.id)) ORDER BY s.id
+                 SELECT s.id, s.cited, array_fill(1::int2, ARRAY[cardinality(s.cited)]) FROM stage s
+                 WHERE s.id IN (SELECT id FROM kept) AND (s.cited <> '{}' OR (SELECT true FROM lit.cites c WHERE c.work_id = s.id LIMIT 1))
+                 ORDER BY s.id
                  ON CONFLICT (work_id) DO UPDATE SET (cited, sources) =
                      (SELECT j.c, j.s FROM lit.join_links(k.cited, k.sources, excluded.cited, excluded.sources, 1::int2) j)",
-                &[&v],
+                &[],
             )
             .await
             .map_err(fail)?;
@@ -16391,26 +16537,51 @@ CREATE VIEW lit.paper AS
     /// Joins staged PubMed records with papers about which other services have already added something, and with papers
     /// that had no PubMed number before.
     async fn complete(t: &Transaction<'_>, v: i32, again: bool) -> Result<usize> {
-        let read = |r: &Row| -> Result<Work> { serde_json::from_str(r.get("new")).map_err(|e| Error::parse("a PubMed record", e)) };
-        let mut lines = Vec::new();
-        let sql =
-            "SELECT w.id, w.cited_by, w.cited_from, w.body::text AS body, s.body::text AS new FROM stage s JOIN lit.work w ON w.id = s.id
-                   WHERE w.version < $1 OR $2 AND w.version = $1 AND w.sources <> 1 ORDER BY w.id FOR UPDATE OF w";
-        for r in t.query(sql, &[&v, &again]).await.map_err(fail)? {
-            let new = read(&r)?;
-            lines.push(Line::new(r.get("id"), v, &update(work_of(&r)?, new))?);
+        let ids = |rows: Vec<Row>| rows.iter().map(|r| r.get(0)).collect::<Vec<i32>>();
+        let stored = async |sql: &str, ids: &[i32]| -> Result<HashMap<i32, Work>> {
+            let mut all = HashMap::new();
+            for some in ids.chunks(2_000) {
+                for r in t.query(sql, &[&some]).await.map_err(fail)? {
+                    all.insert(r.get("id"), work_of(&r)?);
+                }
+            }
+            Ok(all)
+        };
+        const STAGED: &str =
+            "SELECT id, NULL::int4 AS cited_by, NULL::int2 AS cited_from, body::text AS body FROM stage WHERE id = ANY($1)";
+        const THERE: &str = "SELECT id, cited_by, cited_from, body::text AS body FROM lit.work WHERE id = ANY($1) FOR UPDATE";
+
+        let left = "SELECT s.id FROM stage s WHERE NOT EXISTS (SELECT FROM kept k WHERE k.id = s.id) ORDER BY s.id";
+        let left = ids(t.query(left, &[]).await.map_err(fail)?);
+        let sql = "SELECT id FROM lit.work WHERE id = ANY($3) AND (version < $1 OR $2 AND version = $1 AND sources <> 1) ORDER BY id";
+        let mut ours = Vec::new();
+        for some in left.chunks(2_000) {
+            ours.extend(ids(t.query(sql, &[&v, &again, &some]).await.map_err(fail)?));
         }
+        let (old, mut new) = (stored(THERE, &ours).await?, stored(STAGED, &ours).await?);
+        let mut lines = Vec::new();
+        for (id, old) in old {
+            let new = new.remove(&id).ok_or_else(|| Error::Database("A record disappeared while it was stored.".into()))?;
+            lines.push(Line::new(id, v, &update(old, new))?);
+        }
+        lines.sort_by_key(|l| l.id);
         write(t, &lines).await?;
-        let sql = "WITH l AS MATERIALIZED (SELECT id, doi, pmcid, title_hash FROM lit.work WHERE id >= 1000000000),
-                   m AS (SELECT l.id AS old, s.id AS new FROM l JOIN stage s ON s.doi = l.doi
-                         UNION SELECT l.id, s.id FROM l JOIN stage s ON s.pmcid = l.pmcid
-                         UNION SELECT l.id, s.id FROM l JOIN stage s ON s.title_hash = l.title_hash)
-                   SELECT m.old AS id, w.cited_by, w.cited_from, w.body::text AS body, p.body::text AS new, m.new AS pmid
-                   FROM m JOIN lit.work w ON w.id = m.old JOIN lit.work p ON p.id = m.new ORDER BY m.old, m.new FOR UPDATE OF w, p";
+        t.execute("INSERT INTO kept SELECT * FROM unnest($1::int4[])", &[&ours]).await.map_err(fail)?;
+
+        // Papers without a PubMed number are few beside PubMed, so they are compared with the whole file at once.
+        t.batch_execute("SET LOCAL enable_nestloop = off").await.map_err(fail)?;
+        let sql = "WITH l AS MATERIALIZED (SELECT id, doi, pmcid, title_hash FROM lit.work WHERE id >= 1000000000)
+                   SELECT l.id, s.id FROM l JOIN stage s ON s.doi = l.doi
+                   UNION SELECT l.id, s.id FROM l JOIN stage s ON s.pmcid = l.pmcid
+                   UNION SELECT l.id, s.id FROM l JOIN stage s ON s.title_hash = l.title_hash ORDER BY 1, 2";
+        let pairs: Vec<(i32, i32)> = t.query(sql, &[]).await.map_err(fail)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+        t.batch_execute("SET LOCAL enable_nestloop = on").await.map_err(fail)?;
         let mut done = HashSet::new();
-        for r in t.query(sql, &[]).await.map_err(fail)? {
-            let (old, new, pmid) = (work_of(&r)?, read(&r)?, r.get::<_, i32>("pmid"));
-            let id: i32 = r.get("id");
+        for (id, pmid) in pairs {
+            // Two papers of ours can turn out to be the same one, so each is read as the one before has left it.
+            let (Some(old), Some(new)) = (stored(THERE, &[id]).await?.remove(&id), stored(THERE, &[pmid]).await?.remove(&pmid)) else {
+                continue;
+            };
             let same = !old.ids.conflicts_with(&new.ids) && (old.ids.shares_any(&new.ids) || same_by_title(&old, &new));
             if same && done.insert(id) {
                 write(t, &[Line::new(pmid, v, &update(old, new))?]).await?;
@@ -24695,10 +24866,11 @@ pub mod library {
         /// `again` is the number of the search that this one repeats.
         async fn search_as(&self, ask: &Search, again: Option<i32>) -> Result<Found> {
             let q = self.db.widened(&ask.typed).await?;
-            if q.is_empty() {
-                return Err(Error::input("There is nothing to search for. Type some words, for example: lit search heart failure"));
-            }
             let mut notes: Vec<String> = q.notes.iter().map(|n| n.text.clone()).collect();
+            if q.is_empty() {
+                notes.push("There is nothing to search for. Type some words, for example: lit search heart failure".into());
+                return Err(Error::input(notes.join("\n")));
+            }
             if ask.strict && q.was_changed() {
                 return Err(Error::input(format!("The search is not clear, so nothing was sent:\n{}", notes.join("\n"))));
             }
@@ -25301,7 +25473,8 @@ pub mod library {
                 t.set_own_aside();
                 self.weigh(&net, &mut t).await?;
                 if round < rounds {
-                    self.compare(&net, &mut t, 400).await?;
+                    // What a busy service does not give now is asked for again at the end.
+                    self.compare(&net.hurried(), &mut t, 400).await?;
                     let done: HashSet<i32> = t.followed.iter().map(|f| f.id).collect();
                     t.front = t.list.iter().map(|l| l.id).filter(|id| !done.contains(id)).take(ask.follow.max(1)).collect();
                     t.followed.extend(t.front.iter().map(|id| Followed { id: *id, sets: 0, weight: 0.5f64.powi(i32::from(round)) }));
@@ -26607,10 +26780,11 @@ pub mod library {
             let keep = if ask.everything { Keep::ALL } else { Keep::SLIM };
             let total = files.len();
             if ask.from.is_empty() && total > 50 {
-                // Measured on files of 2026: a file is 45 MB to fetch, and one of the yearly set fills about 80 MB here.
+                // Measured in 2026 on 34 files with a million papers, and carried over to the size of all files.
                 let yearly = files.iter().filter(|f| matches!(&f.1, From::Net(f) if f.yearly)).count();
                 let room = if plan.is_none() && yearly > 0 {
-                    format!(" The database will grow by very roughly {} GB.", (yearly * 80).div_ceil(1_000))
+                    let gb = |mb: usize| (yearly * mb).div_ceil(1_000);
+                    format!(" The database will grow by very roughly {} GB and the search index by {} GB.", gb(65), gb(20))
                 } else {
                     String::new()
                 };
@@ -27037,7 +27211,7 @@ lit concept delete gliosis")]
 lit load pubmed --newest 30           the newest daily files
 lit load pubmed Downloads/pubmed      files that you have, from a folder or one by one
 lit load pubmed --only \"heart failure\"  all of PubMed, keeping what matches
-lit load pubmed                       all of PubMed: about 40 million papers, many hours, over 100 GB")]
+lit load pubmed                       all of PubMed: about 40 million papers, some hours, about 110 GB")]
         Load {
             /// basics, mesh, genes, journals, retractions or pubmed
             what: String,

@@ -602,3 +602,11 @@ fn records_that_say_little_are_joined_only_when_all_of_it_agrees() {
     assert!(same(&chapter("The heart"), &chapter("The Heart")) && !same(&chapter("The heart"), &chapter("The kidney")));
     assert_eq!(Work::default().fingerprint(), None);
 }
+
+#[test]
+fn a_possessive_after_a_chinese_full_stop() {
+    // This record of PubMed once ended the program: 。 is three bytes long.
+    let t = Tokens::new("结论。Alzheimer's disease, 2,000's");
+    assert!(t.contains(&phrase_forms("Alzheimers disease")) && t.contains(&phrase_forms("alzheimer's disease")));
+    assert!(t.contains(&phrase_forms("2000s")) && t.contains(&phrase_forms("结论")));
+}

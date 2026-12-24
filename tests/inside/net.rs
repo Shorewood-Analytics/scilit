@@ -112,6 +112,16 @@ async fn many_refusals_in_a_row_are_waited_out() {
 }
 
 #[tokio::test]
+async fn what_can_be_asked_later_is_not_waited_for() {
+    let (set, seen) = server(|_, _| reply(429, "")).await;
+    let net = Net::new(set).unwrap();
+    let started = Instant::now();
+    let e = net.hurried().icite_counts(&[1]).await.unwrap_err();
+    assert!(e.is_temporary() && started.elapsed() < Duration::from_secs(5), "{e}");
+    assert_eq!((hold(&seen).len(), net.held()["NIH iCite"].milliseconds), (2, 2_000), "copies share what they know");
+}
+
+#[tokio::test]
 async fn refusals_come_back_as_plain_words() {
     let ask = |status: u16, body: &'static str, wait: Option<&'static str>| async move {
         let (set, seen) = server(move |_, _| wait.map_or(reply(status, body), |w| reply(status, body).with("retry-after", w))).await;
