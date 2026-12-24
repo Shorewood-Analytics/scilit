@@ -5708,7 +5708,7 @@ pub mod query {
     const MAX_SYNONYMS: usize = 40;
 
     /// What the name of a concept set is compared by. `#glial_activation` and "Glial activation" are the same set.
-    pub(crate) fn concept_key(name: &str) -> String {
+    pub fn concept_key(name: &str) -> String {
         fold(&text::squeeze(&name.replace(['_', '#'], " ")))
     }
 
@@ -15418,7 +15418,9 @@ CREATE INDEX decision_item ON lit.decision (project_id, work_id, stage, who, id)
 CREATE VIEW lit.standing AS
     SELECT i.project_id, i.work_id, s.stage, coalesce(nullif(f.verdict, 0),
                CASE WHEN j.n < p.reviewers THEN 0 WHEN j.low = j.high THEN j.low ELSE 4 END)::int2 AS verdict,
-           j.n::int4 AS judged, coalesce(CASE WHEN f.verdict <> 0 THEN f.reason END, j.reason, '') AS reason
+           j.n::int4 AS judged,
+           -- As long as a judgement is missing, a reason would tell the others what somebody thinks of the paper.
+           coalesce(CASE WHEN f.verdict <> 0 THEN f.reason WHEN j.n >= p.reviewers THEN j.reason END, '') AS reason
     FROM lit.item i JOIN lit.project p ON p.id = i.project_id CROSS JOIN (VALUES (1::int2), (2::int2)) s (stage)
     LEFT JOIN LATERAL (SELECT d.verdict, d.reason FROM lit.decision d
         WHERE d.project_id = i.project_id AND d.work_id = i.work_id AND d.stage = s.stage AND d.settles ORDER BY d.id DESC LIMIT 1) f ON true
@@ -17449,12 +17451,16 @@ CREATE VIEW lit.paper AS
             Ok(self.rows(&format!("{PROJECT} ORDER BY key"), &[]).await?.iter().map(project_of).collect())
         }
         /// Finds a project by its name or number, by the start of its name, or by a name with a typing mistake, if only
-        /// one project fits.
+        /// one project fits. `#12` is the project with this number and no other.
         pub async fn project(&self, name: &str) -> Result<Project> {
             let key = project_key(name);
             let all = self.projects().await?;
-            let exact = |p: &&Project| project_key(&p.name) == key || p.id.to_string() == key;
-            if let Some(p) = all.iter().find(exact) {
+            if let Some(n) = key.strip_prefix('#').and_then(|n| n.trim().parse::<i32>().ok()) {
+                let gone = || Error::NotFound(format!("There is no project with the number {n} any more."));
+                return all.into_iter().find(|p| p.id == n).ok_or_else(gone);
+            }
+            let named = all.iter().find(|p| project_key(&p.name) == key);
+            if let Some(p) = named.or_else(|| all.iter().find(|p| p.id.to_string() == key)) {
                 return Ok(p.clone());
             }
             let close: Vec<&Project> = all
@@ -17677,6 +17683,10 @@ CREATE VIEW lit.paper AS
         pub text: String,
     }
 
+    fn note_of(r: &Row) -> Note {
+        Note { id: r.get(0), work: r.get(1), who: r.get(2), at: r.get(3), text: r.get(4) }
+    }
+
     impl Db {
         /// Writes a note on a paper and returns the number of the note.
         pub async fn add_note(&self, work: i32, project: Option<i32>, note: &str) -> Result<i32> {
@@ -17693,13 +17703,19 @@ CREATE VIEW lit.paper AS
         }
         pub async fn notes(&self, works: &[i32]) -> Result<Vec<Note>> {
             let sql = format!("SELECT id, work_id, who, {TIME}, text FROM lit.note WHERE work_id = ANY($1) ORDER BY id");
-            let note = |r: &Row| Note { id: r.get(0), work: r.get(1), who: r.get(2), at: r.get(3), text: r.get(4) };
-            Ok(self.rows(&sql, &[&works]).await?.iter().map(note).collect())
+            Ok(self.rows(&sql, &[&works]).await?.iter().map(note_of).collect())
         }
-        /// Removes a note and returns its text, so that it can be written again.
-        pub async fn remove_note(&self, id: i32) -> Result<String> {
-            let rows = self.rows("DELETE FROM lit.note WHERE id = $1 RETURNING text", &[&id]).await?;
-            rows.first().map(|r| r.get(0)).ok_or_else(|| Error::NotFound(format!("There is no note with the number {id}.")))
+        /// Removes a note that this person wrote, and returns it, so that it can be written again.
+        pub async fn remove_note(&self, id: i32) -> Result<Note> {
+            let sql = format!("DELETE FROM lit.note WHERE id = $1 AND who = $2 RETURNING id, work_id, who, {TIME}, text");
+            if let Some(r) = self.rows(&sql, &[&id, &self.who]).await?.first() {
+                return Ok(note_of(r));
+            }
+            let other = self.rows("SELECT who FROM lit.note WHERE id = $1", &[&id]).await?;
+            Err(match other.first().map(|r| r.get::<_, String>(0)) {
+                Some(who) => Error::input(format!("This note was written by {who}, so only {who} can delete it.")),
+                None => Error::NotFound(format!("There is no note with the number {id}.")),
+            })
         }
         pub async fn tag(&self, works: &[i32], name: &str) -> Result<()> {
             let name = text::squeeze(name);
@@ -24494,7 +24510,7 @@ pub mod library {
                 return Ok(Synced::default());
             }
             if changed > 5_000 {
-                self.tell(&format!("Updating the search index: {changed} papers."));
+                self.tell(&format!("Updating the search index: {}.", papers(changed)));
             }
             let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
             let memory = if changed > 20_000 { threads * 128 } else { threads * 20 } * 1_000_000;
@@ -24738,7 +24754,19 @@ pub mod library {
                                     name = project.name
                                 ));
                             }
-                            items.iter().filter(|i| fits(i.verdict())).map(|i| i.id).collect()
+                            let ids: Vec<i32> = items.iter().filter(|i| fits(i.verdict())).map(|i| i.id).collect();
+                            if ids.is_empty() {
+                                wrong.push(match wanted {
+                                    Some(Verdict::Include) => format!("No paper of \"{}\" is included so far.", project.name),
+                                    Some(Verdict::Exclude) => format!("No paper of \"{}\" is excluded so far.", project.name),
+                                    Some(Verdict::Maybe) => format!("No paper of \"{}\" is judged \"maybe\" so far.", project.name),
+                                    Some(Verdict::Conflict) => format!("People do not disagree about any paper of \"{}\".", project.name),
+                                    Some(Verdict::Waiting) => format!("No paper of \"{}\" is waiting for a judgement.", project.name),
+                                    None => format!("The project \"{}\" holds no papers.", project.name),
+                                });
+                                continue;
+                            }
+                            ids
                         }
                     };
                     if ids.is_empty() {
@@ -27309,6 +27337,12 @@ pub mod words {
         }
     }
 
+    impl From<crate::query::Step> for Point {
+        fn from(s: crate::query::Step) -> Point {
+            Point::with(s.text, s.parts)
+        }
+    }
+
     impl fmt::Display for Point {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             self.write(f, 0)
@@ -27469,7 +27503,10 @@ pub mod words {
 
     /// The title on one line.
     pub fn title(w: &Work) -> String {
-        plain_title(&w.title)
+        match w.ids.best() {
+            Some(id) if w.title.trim().is_empty() => format!("(no title known: {id})"),
+            _ => plain_title(&w.title),
+        }
     }
 
     fn plain_title(title: &str) -> String {
@@ -27487,6 +27524,7 @@ pub mod words {
         let list = w.ids.list().into_iter().map(|i| match i {
             Id::Pmid(n) => format!("PMID {n}"),
             Id::Doi(d) => format!("doi {d}"),
+            Id::OpenAlex(_) => format!("OpenAlex {i}"),
             i => i.to_string(),
         });
         let v: Vec<String> = list.collect();
@@ -27981,7 +28019,14 @@ pub mod words {
 
     /// An earlier search, chain or import in one line.
     pub fn past(r: &Run) -> String {
-        format!("{} {}: {} ({}, found {})", run_name(r.kind), r.id, r.typed, when(&r.at), number(r.found))
+        format!("{} {}: {} ({}, found {})", run_name(r.kind), r.id, r.typed, when(&r.at), found_by(r))
+    }
+
+    /// How many papers an earlier search or chain found. A chain can meet far more than it lists.
+    pub fn found_by(r: &Run) -> String {
+        let listed = r.detail.get("list").and_then(Value::as_array).map(|l| l.len() as i64);
+        let best = listed.filter(|n| *n < i64::from(r.found)).map(|n| format!(", the best {} listed", number(n)));
+        format!("{}{}", papers(r.found), best.unwrap_or_default())
     }
 
     /// One request that was sent, cut to `longest` letters.
@@ -28000,11 +28045,11 @@ pub mod words {
                 format!("Papers: {}", number(st.papers)),
                 [
                     format!("with abstract: {}", number(st.with_abstract)),
-                    format!("with known references: {}", number(st.with_references)),
                     format!("with full text: {}", number(st.full_texts)),
                     format!("retracted: {}", number(st.retracted)),
                 ],
             ),
+            Point::new(format!("Papers whose references are known, also those known by number only: {}", number(st.with_references))),
             Point::new(format!("Projects: {}. Searches and chains: {}.", number(st.projects), number(st.runs))),
         ];
         if let Some(f) = &st.pubmed_file {
@@ -28034,7 +28079,7 @@ pub mod words {
         let mut out = vec![
             Point::new(format!("{} {}, {} by {}", run_name(r.kind), r.id, when(&r.at), r.who)),
             Point::new(format!("Typed: {}", r.typed)),
-            Point::new(format!("Found: {}", papers(r.found))),
+            Point::new(format!("Found: {}", found_by(r))),
         ];
         if let Some(q) = r.detail.get("read_as").and_then(Value::as_str) {
             out.push(Point::new(format!("Read as: {q}")));
@@ -29512,8 +29557,8 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let first = words.first().map(|w| w.to_lowercase()).unwrap_or_default();
             if (first == "delete" || first == "remove") && words.len() == 2 {
                 let n = words[1].parse().map_err(|_| Error::input("Give the number of the note, as shown by: lit show"))?;
-                let text = self.lib.db.remove_note(n).await?;
-                return Ok(say(format!("Deleted the note: {text}\n")));
+                let note = self.lib.db.remove_note(n).await?;
+                return Ok(say(format!("Deleted the note: {}\n", note.text)));
             }
             let (Some(p), Some(_)) = (words.first(), words.get(1)) else {
                 return Err(Error::input("Write: lit note 3 your words about the paper"));

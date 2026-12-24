@@ -87,6 +87,12 @@ a {
 a:visited {
   color: var(--seen);
 }
+/* A link in running text can be pressed a little above and below its words too. The lines stay where they are. */
+p a:not(.big),
+li a:not(.big),
+dd a:not(.big) {
+  padding-block: 0.4rem;
+}
 :focus-visible {
   outline: 4px solid var(--link);
   outline-offset: 3px;
@@ -122,7 +128,17 @@ a:visited {
   align-items: center;
   min-height: 3rem;
   min-width: 3rem;
-  padding: 0.4rem 0.8rem;
+  padding-block: 0.4rem;
+}
+.row > .big {
+  margin-inline-end: 1.6rem;
+}
+/* The words of the menu begin where the text begins. Only the area for pressing reaches further out. */
+.top nav a {
+  padding-inline: 0.8rem;
+}
+.top nav ul {
+  margin-inline-start: -0.8rem;
 }
 .top nav a[aria-current] {
   color: var(--ink);
@@ -155,7 +171,19 @@ input[inputmode="numeric"] {
   width: 9rem;
 }
 input[type="file"] {
-  padding: 0.75rem;
+  padding: 0.5rem;
+}
+input::file-selector-button {
+  font: inherit;
+  font-weight: 600;
+  min-height: 2.5rem;
+  padding: 0.3rem 0.9rem;
+  margin-right: 0.8rem;
+  background: var(--paper);
+  border: 2px solid var(--press);
+  border-radius: 0.4rem;
+  color: var(--press);
+  cursor: pointer;
 }
 textarea {
   min-height: 8rem;
@@ -226,6 +254,12 @@ legend {
   height: 1.6rem;
   margin: 0;
   accent-color: var(--press);
+  /* The edge that browsers draw is hard to see in the dark. */
+  border-radius: 0.2rem;
+  box-shadow: 0 0 0 2px var(--line);
+}
+.tick input[type="radio"] {
+  border-radius: 50%;
 }
 
 /* What unfolds. */

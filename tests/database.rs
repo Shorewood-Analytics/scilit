@@ -401,6 +401,15 @@ fn two_reviewers_judge_without_seeing_each_other() {
         let (seen, hidden) = bo.decisions(p, 1).await.unwrap();
         assert!(seen.is_empty() && hidden, "Bo is told that there is a judgement, not which");
         assert_eq!(bo.to_judge(p, Abstract, 10).await.unwrap(), [1, 2, 3, 4]);
+        anna.decide(p, &[4], Abstract, Exclude, "wrong dose", false).await.unwrap();
+        let place = bo.places(4).await.unwrap().remove(0);
+        let item = bo.items(p).await.unwrap().remove(3);
+        assert_eq!(
+            (place.verdict, &*place.reason, item.verdict(), &*item.reason),
+            (Waiting, "", Waiting, ""),
+            "a reason would tell as much"
+        );
+        anna.decide(p, &[4], Abstract, Waiting, "", false).await.unwrap();
         bo.decide(p, &[1], Abstract, Include, "", false).await.unwrap();
         bo.decide(p, &[2], Abstract, Exclude, "wrong species", false).await.unwrap();
         assert_eq!((stands(1, Abstract).await, stands(2, Abstract).await), (Include, Conflict));
