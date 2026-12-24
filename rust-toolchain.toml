@@ -1,0 +1,5 @@
+# The Rust version that this repository is built and checked with, here and on GitHub.
+# Raise it on purpose, in a change of its own: a newer linter finds new things.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
