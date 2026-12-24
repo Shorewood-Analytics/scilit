@@ -1,6 +1,9 @@
 // Tests of how the command line reads what was typed, included into the module `cli`.
 
 use super::*;
+use crate::library::services;
+use crate::model::Source;
+use crate::net::Net;
 use clap::CommandFactory;
 
 fn read(s: &str) -> (Vec<String>, bool) {
@@ -33,6 +36,10 @@ fn words_that_are_no_command_are_searched_for() {
         ("--settings x.txt heart failure", "--settings x.txt search heart failure"),
         ("--in all heart failure", "search --in all heart failure"),
         ("projects", "project"),
+        ("profiles", "profiles"),
+        ("profile gene expression", "profile gene expression"),
+        ("--no-profile heart failure", "--no-profile search heart failure"),
+        ("chain reaction --follow 5", "chain reaction --follow 5"),
         ("set up", "setup"),
         ("5 fluorouracil", "search 5 fluorouracil"),
         ("status --json", "status --json"),
@@ -64,6 +71,8 @@ fn words_that_are_no_command_are_searched_for() {
         ("history of medicine", "search history of medicine"),
         ("help seeking", "search help seeking"),
         ("check valve", "search check valve"),
+        ("profiles of gene expression", "search profiles of gene expression"),
+        ("profle", "profile"),
     ] {
         let (is, noted) = read(typed);
         assert_eq!(is.join(" "), meant, "{typed}");
@@ -79,6 +88,8 @@ fn connecting_words_are_read_with_and_without_dashes() {
         ("remove 3 --from Heart review", "remove 3 from Heart review"),
         ("exclude 4 --in Heart --why wrong", "exclude 4 in Heart --why wrong"),
         ("tag 3 --as methods", "tag 3 as methods"),
+        ("profile set rounds 2 --for Heart review", "profile set rounds 2 for Heart review"),
+        ("profile copy mine --to Heart review", "profile copy mine to Heart review"),
         ("import refs.ris to Heart", "import refs.ris --to Heart"),
         ("read a.pdf b.pdf as 3 to Heart", "read a.pdf b.pdf --as 3 --to Heart"),
         ("chain 3 5 to Heart --back", "chain 3 5 --to Heart --back"),
@@ -115,6 +126,34 @@ fn papers_and_names_are_told_apart() {
 }
 
 #[test]
+fn options_say_what_counts_without_them() {
+    let (all, mut own) = (Cli::command(), join([]).parameters());
+    for (command, option, parameter) in [
+        ("search", "services", "services"),
+        ("search", "order", "order"),
+        ("search", "most", "most"),
+        ("chain", "links", "links"),
+        ("chain", "both", "direction"),
+        ("chain", "rounds", "rounds"),
+        ("chain", "follow", "follow"),
+        ("chain", "keep", "keep"),
+        ("related", "keep", "keep"),
+        ("list", "show", "show"),
+        ("history", "show", "show"),
+        ("again", "abstracts", "abstracts"),
+        ("export", "format", "format"),
+    ] {
+        let value = &join([]).parameters().into_iter().find(|p| p.name == parameter).unwrap().value;
+        let option = all.find_subcommand(command).unwrap().get_arguments().find(|a| a.get_id() == option).unwrap();
+        let help = option.get_help().unwrap().to_string();
+        assert!(help.ends_with(&format!(" [default: from your profile, or {value}]")), "{command}: {help}");
+        own.retain(|p| p.name != parameter);
+    }
+    // For one search, what would always be asked for can simply be typed.
+    assert_eq!(own.iter().map(|p| p.name).collect::<Vec<_>>(), ["always"], "every other parameter has an option");
+}
+
+#[test]
 fn numbers_are_easy_to_read() {
     assert_eq!([0, 7, 999, 1_000, 1_234_567].map(number), ["0", "7", "999", "1,000", "1,234,567"]);
     assert_eq!(words::ranges(&[1, 2, 3, 7, 9, 10]), "1-3, 7, 9-10");
@@ -124,10 +163,18 @@ fn numbers_are_easy_to_read() {
 #[test]
 fn services_are_chosen_by_name() {
     let all = &Net::SEARCHABLE;
-    assert_eq!(services("pubmed, Europe PMC", all).unwrap(), [Source::PubMed, Source::EuropePmc]);
+    for typed in ["pubmed, Europe PMC", "PubMed and europepmc", "pubmed europe pmc", "pubmed & europe, medline"] {
+        assert_eq!(services(typed, all).unwrap(), [Source::PubMed, Source::EuropePmc], "{typed}");
+    }
     assert_eq!(services("all", all).unwrap().len(), all.len());
     assert_eq!(services("library", all).unwrap(), []);
-    for (typed, says) in [("biorxiv", "europepmc"), ("google scholar", "openalex"), ("icite", "cannot"), ("xyz", "do not know")] {
+    for (typed, says) in [
+        ("biorxiv", "europepmc"),
+        ("google scholar", "openalex"),
+        ("pubmed google scholar", "openalex"),
+        ("icite", "cannot"),
+        ("pubmed and xyz abc", "do not know the service \"xyz abc\""),
+    ] {
         assert!(services(typed, all).unwrap_err().to_string().contains(says), "{typed}");
     }
 }

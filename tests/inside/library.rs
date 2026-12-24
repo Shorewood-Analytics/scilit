@@ -147,6 +147,43 @@ fn a_search_names_each_paper_once() {
 }
 
 #[test]
+#[ignore = "needs PostgreSQL"]
+fn what_a_profile_always_asks_for_is_sent_to_every_service() {
+    with_database(async |s| {
+        let (lib, seen) = library(s, |_| reply(404, "")).await;
+        let ask = Search {
+            typed: "(brca1 OR olaparib) AND 2019:2030[dp]".into(),
+            always: "2015:2022[dp] AND english[la]".into(),
+            sources: Net::SEARCHABLE.to_vec(),
+            ..Default::default()
+        };
+        // Every service refuses here. What it was asked is what counts.
+        lib.search(&ask).await.unwrap_err();
+        let sent: Vec<String> = crate::net::hold(&seen)
+            .iter()
+            .map(|r| crate::ids::percent_decode(&format!("{}\n{}", r.head, r.body)).replace('+', " "))
+            .collect();
+        let to = |host: &str| sent.iter().find(|r| r.contains(host)).unwrap_or_else(|| panic!("{host} was not asked: {sent:#?}"));
+        let pubmed = to("esearch.fcgi");
+        assert!(pubmed.contains("(brca1 OR olaparib) AND 2019:2030[dp] AND 2015:2022[dp] AND english[la]"), "{pubmed}");
+        let europe = to("ebi.ac.uk/europepmc");
+        for part in ["2019-01-01", "2030-12-31", "2015-01-01", "2022-12-31", "LANG:", " OR ", ") AND "] {
+            assert!(europe.contains(part), "{part} is missing: {europe}");
+        }
+        let openalex = to("api.openalex.org");
+        for part in ["from_publication_date:2019-01-01", "to_publication_date:2022-12-31", "language:en", " OR "] {
+            assert!(openalex.contains(part), "{part} is missing: {openalex}");
+        }
+        // These take one period only: what both have in common.
+        assert!(to("api.semanticscholar.org").contains("year=2019-2022"), "{sent:#?}");
+        let crossref = to("api.crossref.org");
+        assert!(crossref.contains("from-pub-date:2019,until-pub-date:2022"), "{crossref}");
+        let trials = to("clinicaltrials.gov");
+        assert!(trials.contains("RANGE[2019-01-01,2030-12-31]") && trials.contains("RANGE[2015-01-01,2022-12-31]"), "{trials}");
+    });
+}
+
+#[test]
 fn papers_that_turn_out_to_be_one_are_counted_once() {
     let linked = |id, cites: &[i32], cited_by: &[i32], sources| Linked {
         id,

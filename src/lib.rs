@@ -18,7 +18,7 @@
 //! | [`chain`]   | Ranks the papers that citation links lead to                              | yes |
 //! | [`db`]      | PostgreSQL: storage, bulk loading, projects, screening                    | no  |
 //! | [`index`]   | The local search index                                                    | no  |
-//! | [`library`] | Whole jobs: search, chain, read, check, import, load                      | no  |
+//! | [`library`] | Whole jobs: search, chain, read, check, import, load; saved parameters    | no  |
 //! | [`words`]   | What all this has to say, for the terminal, for pages and for programs     | no  |
 //! | [`cli`]     | The `lit` command                                                         | no  |
 //!
@@ -5378,6 +5378,21 @@ pub mod query {
             self.node = w.widen(node);
         }
 
+        /// Both searches in one: a record has to be what each of them asks for. An empty one asks for nothing.
+        pub fn and(&self, also: &Query) -> Query {
+            let parts = |n: &Node| match n {
+                Node::And(v) => v.clone(),
+                n => vec![n.clone()],
+            };
+            let node = match (self.is_empty(), also.is_empty()) {
+                (true, _) => also.node.clone(),
+                (_, true) => self.node.clone(),
+                _ => Node::And([parts(&self.node), parts(&also.node)].concat()),
+            };
+            let typed = text::squeeze(&format!("{} {}", self.typed, also.typed));
+            Query { typed, node, notes: [&self.notes[..], &also.notes[..]].concat() }
+        }
+
         /// The query in the syntax it was read in, with every bracket shown.
         pub fn canonical(&self) -> String {
             let mut s = String::new();
@@ -7136,16 +7151,18 @@ pub mod query {
             Translation { query: words.join(" "), losses }
         }
 
-        /// First and last day of publication the search asks for, when it asks for one period only.
+        /// First and last day of publication the search asks for. Of several periods it is what they have in common, if
+        /// anything.
         pub fn period(&self) -> Option<(Option<Date>, Option<Date>)> {
             let mut parts = Vec::new();
             conjuncts(&self.node, false, &mut parts);
-            let mut found = parts.iter().filter_map(|(not, n)| match n {
+            let periods = parts.iter().filter_map(|(not, n)| match n {
                 Node::Dates { field: Field::Published | Field::Online | Field::Printed, from, to } if !not => Some((*from, *to)),
                 _ => None,
             });
-            let first = found.next();
-            if found.next().is_some() { None } else { first }
+            let (from, to) = periods
+                .reduce(|a, b| (a.0.into_iter().chain(b.0).max_by_key(|d| d.low()), a.1.into_iter().chain(b.1).min_by_key(|d| d.high())))?;
+            from.zip(to).is_none_or(|(a, b)| a.low() <= b.high()).then_some((from, to))
         }
     }
 
@@ -7690,14 +7707,18 @@ pub mod export {
     use super::*;
     use crate::ids::{Id, clean_issn};
     use crate::model::{Author, Date, Kind, LONGEST_ABSTRACT, Mesh, Notice, NoticeKind, Qualifier, Section, Source, Work, month_number};
+    use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
     use std::collections::HashMap;
     use std::fmt::Write as _;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
     pub enum Format {
+        #[default]
         Ris,
         Bibtex,
+        #[serde(rename = "csl")]
         CslJson,
         Csv,
         Json,
@@ -15368,6 +15389,15 @@ CREATE TABLE lit.project (
     reviewers int2 NOT NULL DEFAULT 1,       -- how many people judge each paper independently
     made      timestamptz NOT NULL DEFAULT now()
 );
+-- The parameters that a person or a project has saved.
+CREATE TABLE lit.profile (
+    who        text UNIQUE,
+    project_id int4 UNIQUE REFERENCES lit.project ON DELETE CASCADE,
+    params     jsonb NOT NULL,
+    changed    timestamptz NOT NULL DEFAULT now(),
+    changed_by text NOT NULL,
+    CHECK ((who IS NULL) <> (project_id IS NULL))
+);
 -- Every search, chain and import, exactly as it was done.
 CREATE TABLE lit.run (
     id         int4 GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -15628,7 +15658,8 @@ CREATE VIEW lit.paper AS
     #[derive(Clone, Debug)]
     pub struct Db {
         pool: Pool,
-        /// Under whose name searches, notes and judgements are kept.
+        /// Under whose name searches, notes, judgements and parameters are kept. A program that works for several people
+        /// gives each of them a clone with their name.
         pub who: String,
     }
 
@@ -17423,6 +17454,17 @@ CREATE VIEW lit.paper AS
         pub reasons: Vec<(String, i64)>,
     }
 
+    /// The parameters that a person or a project has saved, as they stand in the database.
+    #[derive(Clone, Debug, PartialEq, Serialize)]
+    pub struct Saved {
+        /// Name of the project. Without one they are a person's own.
+        pub project: Option<String>,
+        /// By name. A newer version of the program can have saved some that this one does not know.
+        pub params: serde_json::Map<String, serde_json::Value>,
+        pub at: String,
+        pub by: String,
+    }
+
     const PROJECT: &str =
         "SELECT id, name, about, private, reviewers, (SELECT count(*) FROM lit.item i WHERE i.project_id = p.id) FROM lit.project p";
 
@@ -17490,6 +17532,43 @@ CREATE VIEW lit.paper AS
         /// Removes a project with its list and judgements. The papers stay in the library.
         pub async fn remove_project(&self, id: i32) -> Result<()> {
             self.run_sql("DELETE FROM lit.project WHERE id = $1", &[&id]).await.map(|_| ())
+        }
+        /// What is saved for a project, or for this person.
+        pub async fn profile(&self, project: Option<i32>) -> Result<Option<Saved>> {
+            let sql = format!(
+                "SELECT p.name, s.params::text, {}, s.changed_by FROM lit.profile s LEFT JOIN lit.project p ON p.id = s.project_id
+                 WHERE CASE WHEN $1::int4 IS NULL THEN s.who = $2 ELSE s.project_id = $1 END",
+                TIME.replace("(at", "(s.changed")
+            );
+            let rows = self.rows(&sql, &[&project, &self.who]).await?;
+            let saved = |r: &Row| {
+                let params = serde_json::from_str(r.get(1)).map_err(|e| Error::Database(format!("A profile cannot be read: {e}")))?;
+                Ok(Saved { project: r.get(0), params, at: r.get(2), by: r.get(3) })
+            };
+            rows.first().map(saved).transpose()
+        }
+        /// Changes what is saved for a project, or for this person. A parameter that is null is taken away, and one that is
+        /// not named stays as it is.
+        pub async fn set_profile(&self, project: Option<i32>, change: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+            let owner = if project.is_some() { "project_id" } else { "who" };
+            let sql = format!(
+                "INSERT INTO lit.profile (who, project_id, params, changed_by)
+                 SELECT CASE WHEN $1::int4 IS NULL THEN $2 END, $1, jsonb_strip_nulls($3::text::jsonb), $2
+                 WHERE $1 IS NULL OR EXISTS (SELECT FROM lit.project WHERE id = $1)
+                 ON CONFLICT ({owner}) DO UPDATE
+                 SET params = jsonb_strip_nulls(lit.profile.params || $3::text::jsonb), changed = now(), changed_by = $2"
+            );
+            let change = serde_json::Value::Object(change.clone()).to_string();
+            if self.run_sql(&sql, &[&project, &self.who, &change]).await? == 0 {
+                return Err(Error::NotFound("This project is no longer there.".into()));
+            }
+            // Where the last parameter was taken away, nothing is saved any more.
+            self.run_sql("DELETE FROM lit.profile WHERE params = '{}'", &[]).await.map(|_| ())
+        }
+        /// Takes away all that is saved for a project, or for this person. Says whether there was anything.
+        pub async fn remove_profile(&self, project: Option<i32>) -> Result<bool> {
+            let sql = "DELETE FROM lit.profile WHERE CASE WHEN $1::int4 IS NULL THEN who = $2 ELSE project_id = $1 END";
+            Ok(self.run_sql(sql, &[&project, &self.who]).await? > 0)
         }
         /// Returns how many of the papers are new to the project.
         pub async fn add_items(&self, project: i32, ids: &[i32]) -> Result<u64> {
@@ -24142,17 +24221,18 @@ pub mod library {
     use super::*;
     use crate::chain::{self, Followed, Linked, Topic};
     use crate::db::{Asked, Brief, Db, Hit, Loaded, NewDocument, Retraction, Run, RunKind, Stored, Verdict, join_hits, renumbered};
+    use crate::export::Format;
     use crate::ids::{FIRST_LOCAL_ID, Id, Ids};
     use crate::index::Index;
     use crate::model::{Date, NoticeKind, Paper, Reference, Source, Work};
     use crate::net::{Key, Links, Looked, Net, Other, PubMedFile, Want};
     use crate::query::{self, Doc, Looser, Order, Query};
     use crate::refs::{self, Certainty, Choice, Sameness};
-    use crate::words::{Reasons, papers, papers_are};
+    use crate::words::{self, Reasons, papers, papers_are};
     use crate::xml::Keep;
     use futures::StreamExt;
     use serde::{Deserialize, Serialize};
-    use serde_json::json;
+    use serde_json::{Map, Value, json};
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     use std::fmt;
     use std::path::{Path, PathBuf};
@@ -24206,6 +24286,14 @@ pub mod library {
             windows.or_else(|| set("HOME").map(|h| h.join(usual)))
         })?;
         Some(base.join("litgraph"))
+    }
+
+    fn yes_or_no(s: &str) -> Option<bool> {
+        match s.to_lowercase().as_str() {
+            "yes" | "y" | "true" | "on" | "1" => Some(true),
+            "no" | "n" | "false" | "off" | "0" => Some(false),
+            _ => None,
+        }
     }
 
     /// The name of the person on this computer.
@@ -24282,11 +24370,8 @@ pub mod library {
                 "name" => self.who = text::squeeze(value),
                 "folder" => self.folder = some().map(PathBuf::from),
                 "offline" => {
-                    self.net.offline = match value.to_lowercase().as_str() {
-                        "yes" | "true" | "on" | "1" => true,
-                        "no" | "false" | "off" | "0" | "" => false,
-                        _ => return Err(Error::input(format!("\"offline\" is yes or no, not \"{value}\"."))),
-                    }
+                    let wrong = || Error::input(format!("\"offline\" is yes or no, not \"{value}\"."));
+                    self.net.offline = !value.is_empty() && yes_or_no(value).ok_or_else(wrong)?;
                 }
                 "email" => self.net.contact = some(),
                 "budget" => {
@@ -24690,8 +24775,7 @@ pub mod library {
         /// Puts names together again, and finds out what a name alone stands for.
         async fn meant(&self, words: &[String]) -> Result<Vec<String>> {
             let words = rejoin(words);
-            let point = words.iter().any(|w| w.split(',').any(|w| is_pointer(&w.to_lowercase())));
-            Ok(if point || words.is_empty() { words } else { vec![self.named(&words.join(" ")).await?] })
+            Ok(if is_name(&words) { vec![self.named(&words.join(" ")).await?] } else { words })
         }
 
         /// Finds the papers a person means. Understands the numbers of the last list (`3`, `2-5`, `all`), PubMed and
@@ -24861,6 +24945,21 @@ pub mod library {
         /// Says what is meant by the words of [`Library::pick`], for messages.
         pub const GROUPS: [&str; 12] = GROUPS;
 
+        /// The projects that the words of [`Library::pick`] name, for [`Library::profile`].
+        pub async fn projects_in(&self, words: &[String]) -> Vec<i32> {
+            let words = rejoin(words);
+            let of_project = |w: &String| {
+                let (kind, name) = w.trim_matches(['"', '“', '”']).split_once(':')?;
+                GROUPS[..6].iter().any(|g| g.eq_ignore_ascii_case(kind.trim())).then(|| name.trim().to_owned())
+            };
+            let names = if is_name(&words) { vec![words.join(" ")] } else { words.iter().filter_map(of_project).collect() };
+            let mut out = Vec::new();
+            for n in names {
+                out.extend(self.db.project(&n).await.map(|p| p.id));
+            }
+            out
+        }
+
         /// Numbers of these papers in the library. Those it does not have, or has without a record, are fetched, unless
         /// they are for a private project. The second list says what could not be found and why.
         pub async fn obtain(&self, ids: &[Id], project: Option<i32>) -> Result<(Vec<Option<i32>>, Vec<(Id, String)>)> {
@@ -24919,7 +25018,7 @@ pub mod library {
         pub typed: String,
     }
 
-    /// Words before a colon that stand for several papers.
+    /// Words before a colon that stand for several papers. After the first six comes the name of a project.
     const GROUPS: [&str; 12] =
         ["project", "included", "excluded", "maybe", "waiting", "conflict", "tag", "run", "search", "new", "refs", "citing"];
 
@@ -24942,6 +25041,11 @@ pub mod library {
         is_group(s) || s.trim_start_matches('#').split('-').all(number) || matches!(s, "last" | "all") || Id::parse(s).is_some()
     }
 
+    /// Whether these words are the bare name of a project or a tag: none of them points to papers.
+    fn is_name(words: &[String]) -> bool {
+        !words.is_empty() && !words.iter().any(|w| w.split(',').any(|w| is_pointer(&w.to_lowercase())))
+    }
+
     /// Puts names of several words back together: `project:Heart editing` comes as two words when the quotes are left out.
     pub fn rejoin(words: &[String]) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
@@ -24960,11 +25064,14 @@ pub mod library {
     // ---- searching -----------------------------------------------------------------------------------
 
     /// What to look for, and where.
-    #[derive(Clone, Debug, Deserialize, Serialize)]
+    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
     #[serde(default)]
     pub struct Search {
         /// As the person typed it, in PubMed's way of writing searches or in plain words.
         pub typed: String,
+        /// A second search that is joined to it with AND, such as `2015:2026[dp] AND english[la]`: what a [`Profile`]
+        /// always asks for.
+        pub always: String,
         /// Services to ask. The library itself is searched in any case.
         pub sources: Vec<Source>,
         pub order: Order,
@@ -24982,6 +25089,7 @@ pub mod library {
         fn default() -> Search {
             Search {
                 typed: String::new(),
+                always: String::new(),
                 sources: vec![Source::PubMed],
                 order: Order::Best,
                 limit: 100,
@@ -25037,6 +25145,31 @@ pub mod library {
     }
 
     impl Library {
+        /// How a search is read, with the names that the library knows for its words, and joined with what a profile
+        /// always asks for.
+        pub async fn reads(&self, typed: &str, always: &str) -> Result<Query> {
+            let q = self.db.widened(typed).await?;
+            Ok(q.and(&self.always(&q, always).await?))
+        }
+
+        /// What a profile always asks for, ready to be joined to a search. Mistakes in it are said to be in the profile.
+        async fn always(&self, typed: &Query, always: &str) -> Result<Query> {
+            let mut q = self.db.widened(always).await?;
+            if q.is_empty() && !always.trim().is_empty() {
+                return Err(Error::input(format!(
+                    "The profile always asks for \"{always}\", and I cannot read that as a search. Correct it with: lit profile set always"
+                )));
+            }
+            q.notes.iter_mut().for_each(|n| n.text = format!("In the profile, after \"always\": {}", n.text));
+            if typed.period().is_some() && q.period().is_some() && typed.and(&q).period().is_none() {
+                let text = format!(
+                    "Your search and the profile, which always asks for \"{always}\", have no day of publication in common, so little or nothing can be found. To search without the profile, add --no-profile."
+                );
+                q.notes.push(query::Note { text, changed: false });
+            }
+            Ok(q)
+        }
+
         /// Searches the library and the services asked for, joins what they find, and writes down what was done.
         pub async fn search(&self, ask: &Search) -> Result<Found> {
             let r = self.search_as(ask, None).await;
@@ -25045,12 +25178,16 @@ pub mod library {
 
         /// `again` is the number of the search that this one repeats.
         async fn search_as(&self, ask: &Search, again: Option<i32>) -> Result<Found> {
-            let q = self.db.widened(&ask.typed).await?;
-            let mut notes: Vec<String> = q.notes.iter().map(|n| n.text.clone()).collect();
-            if q.is_empty() {
+            let typed = self.db.widened(&ask.typed).await?;
+            let texts = |q: &Query| q.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+            if typed.is_empty() {
+                let mut notes = texts(&typed);
                 notes.push("There is nothing to search for. Type some words, for example: lit search heart failure".into());
                 return Err(Error::input(notes.join("\n")));
             }
+            let always = self.always(&typed, &ask.always).await?;
+            let q = typed.and(&always);
+            let mut notes = texts(&q);
             if ask.strict && q.was_changed() {
                 return Err(Error::input(format!("The search is not clear, so nothing was sent:\n{}", notes.join("\n"))));
             }
@@ -25087,7 +25224,7 @@ pub mod library {
                 Some(p) => Some(Arc::new(self.db.item_ids(p).await?.into_iter().collect::<HashSet<i32>>())),
                 None => None,
             };
-            let (own, report, perhaps) = self.search_own(&q, among, ask.order, limit, lists.iter().all(Vec::is_empty))?;
+            let (own, report, perhaps) = self.search_own(&typed, &always, among, ask.order, limit, lists.iter().all(Vec::is_empty))?;
             reports.push(report);
             lists.push(own);
 
@@ -25136,37 +25273,42 @@ pub mod library {
             Ok(Found { run, read_as: q.explain(), notes, reports, hits, unconfirmed, perhaps, query: q })
         }
 
-        /// The library's own answer.
+        /// The library's own answer. Only what was typed is loosened when nothing matches.
         #[allow(clippy::type_complexity)]
         fn search_own(
             &self,
-            q: &Query,
+            typed: &Query,
+            always: &Query,
             among: Option<Arc<HashSet<i32>>>,
             order: Order,
             limit: usize,
             widen: bool,
         ) -> Result<(Vec<i32>, Report, Vec<(String, String)>)> {
             let index = &self.inner.index;
+            let q = typed.and(always);
             let (plan, left_out) = q.plan();
             let mut found = index.search(&plan, among.clone(), order, 0, limit)?;
             let mut r = Report { name: "your library".into(), sent: q.canonical(), notes: left_out, ..Default::default() };
             let mut perhaps = Vec::new();
             if found.total == 0 && widen {
-                for w in q.wordings().iter().flat_map(|w| w.split(' ')).filter(|w| w.chars().count() > 3) {
+                let words = q.wordings().join(" ");
+                for w in words.split(' ').filter(|w| w.chars().count() > 3) {
+                    // What is searched for already is no help.
                     if let Some(s) = index.suggest(w)?
+                        && !words.split(' ').any(|a| a == s)
                         && !perhaps.iter().any(|(a, _)| a == w)
                     {
                         perhaps.push((w.to_owned(), s));
                     }
                 }
-                let (node, note) = match q.loosen() {
+                let (node, note) = match typed.loosen() {
                     Some(Looser::Words(n)) => (n, "Nothing holds these words side by side, so papers that hold all of them are shown."),
                     Some(Looser::Most(v)) => {
                         (query::Node::Or(v), "No paper holds all of these words, so those that hold most of them come first.")
                     }
                     None => return Ok((Vec::new(), Report { total: Some(0), ..r }, perhaps)),
                 };
-                let plan = Query { node, ..q.clone() }.plan().0;
+                let plan = Query { node, ..typed.clone() }.and(always).plan().0;
                 found = index.search(&plan, among, order, 0, limit)?;
                 if found.total > 0 {
                     r.notes.push(note.to_owned());
@@ -25220,7 +25362,7 @@ pub mod library {
     // ---- citation chaining ---------------------------------------------------------------------------
 
     /// What to chain, and how far.
-    #[derive(Clone, Debug, Deserialize, Serialize)]
+    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
     #[serde(default)]
     pub struct Chain {
         /// What the person typed, for the record of what was done.
@@ -25242,6 +25384,8 @@ pub mod library {
         pub limit: usize,
         /// Only papers that match this search.
         pub filter: String,
+        /// Joined to it like [`Search::always`].
+        pub always: String,
         /// Links that were asked for within so many days are taken from the library.
         pub days: i64,
         /// Project that gets the papers of the list.
@@ -25261,6 +25405,7 @@ pub mod library {
                 most: 0,
                 limit: 100,
                 filter: String::new(),
+                always: String::new(),
                 days: 30,
                 into: None,
             }
@@ -25635,10 +25780,11 @@ pub mod library {
                 return Err(Error::input("There is no paper to start from."));
             }
             let limit = ask.limit.clamp(1, 10_000);
-            let filter = if ask.filter.trim().is_empty() { None } else { Some(self.db.widened(&ask.filter).await?) };
-            if filter.as_ref().is_some_and(Query::is_empty) {
+            let only = self.db.widened(&ask.filter).await?;
+            if only.is_empty() && !ask.filter.trim().is_empty() {
                 return Err(Error::input(format!("I cannot read \"{}\" as a search.", ask.filter)));
             }
+            let filter = Some(only.and(&self.always(&only, &ask.always).await?)).filter(|q| !q.is_empty());
             let (net, closed) = self.way_out(ask.into, &own.keys().copied().collect::<Vec<_>>()).await?;
             let mut notes: Vec<String> = filter.iter().flat_map(|q| q.notes.iter().map(|n| n.text.clone())).collect();
             notes.extend(closed.as_deref().map(only_own_links));
@@ -25697,9 +25843,8 @@ pub mod library {
                 matching = Some(list.len());
                 if judge < total {
                     let n = text::number(judge as i64);
-                    notes.push(format!(
-                        "Only the {n} most promising papers were compared with your search. Raise the limit to compare more."
-                    ));
+                    let with = words::narrowed(ask);
+                    notes.push(format!("Only the {n} most promising papers were compared with {with}. Raise the limit to compare more."));
                 }
             }
             list.truncate(limit);
@@ -25957,6 +26102,9 @@ pub mod library {
 
             // First by what ties them to these papers, then by citations as well, and of the best the records are read.
             let total = all.len();
+            if limit > 1_000 && total > 1_000 {
+                notes.push("At most 1,000 related papers are kept.".to_owned());
+            }
             let limit = limit.clamp(1, 1_000);
             let mut list: Vec<Relative> = all.into_iter().map(|(id, r)| Relative { id, ..r }).collect();
             list.sort_by(|a, b| b.ties.total_cmp(&a.ties).then(b.id.cmp(&a.id)));
@@ -26826,29 +26974,29 @@ pub mod library {
         }
     }
 
-    /// Services by the names a person types, separated by commas. "all" stands for all of them, and "library" for none,
-    /// because the library itself is searched in any case.
+    /// Services by the names a person types, separated by commas, by "and" or only by spaces. "all" stands for all of them,
+    /// and "library" for none, because the library itself is searched in any case.
     pub fn services(typed: &str, all: &[Source]) -> Result<Vec<Source>> {
+        let names = || all.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ");
+        let named = |s: String| match s.to_lowercase().as_str() {
+            "library" | "my library" | "mine" | "local" => Some(Vec::new()),
+            "all" | "everywhere" => Some(all.to_vec()),
+            _ => Source::parse(&s).map(|s| vec![s]),
+        };
         let mut out = Vec::new();
-        for s in typed.split([',', ';', '+']).map(str::trim).filter(|s| !s.is_empty()) {
-            if ["library", "my library", "mine", "local"].iter().any(|n| s.eq_ignore_ascii_case(n)) {
-                continue;
-            }
-            if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("everywhere") {
-                out.extend(all);
-                continue;
-            }
-            let names = || all.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ");
-            match Source::parse(s) {
-                Some(s) if all.contains(&s) => out.push(s),
-                Some(s) => return Err(Error::input(format!("{} cannot do this. Choose from: {}.", s.name(), names()))),
-                None => {
+        for part in typed.split([',', ';', '+', '&']) {
+            let words: Vec<&str> = part.split_whitespace().filter(|w| !w.eq_ignore_ascii_case("and")).collect();
+            let mut rest = &words[..];
+            while !rest.is_empty() {
+                // The longest name counts: "europe pmc" is one service, "pubmed openalex" are two.
+                let Some((n, some)) = (1..=rest.len().min(3)).rev().find_map(|n| Some((n, named(rest[..n].join(" "))?))) else {
+                    let s = rest.join(" ");
                     let k = s.to_lowercase();
                     return Err(Error::input(
                         if ["biorxiv", "medrxiv", "preprints", "preprint", "research square"].contains(&k.as_str()) {
-                            "Preprints from bioRxiv, medRxiv and other servers are in Europe PMC. Use: --in europepmc".to_owned()
+                            "Preprints from bioRxiv, medRxiv and other servers are in Europe PMC. Use: europepmc".to_owned()
                         } else if k.contains("scholar") {
-                            "Google Scholar does not let programs search it. OpenAlex and Semantic Scholar cover much the same ground: --in openalex,semanticscholar".to_owned()
+                            "Google Scholar does not let programs search it. OpenAlex and Semantic Scholar cover much the same ground. Use: openalex, semanticscholar".to_owned()
                         } else {
                             format!(
                                 "I do not know the service \"{s}\". Choose from: {}, all, or library for your own library alone.",
@@ -26856,12 +27004,424 @@ pub mod library {
                             )
                         },
                     ));
+                };
+                if let Some(s) = some.iter().find(|s| !all.contains(s)) {
+                    return Err(Error::input(format!("{} cannot do this. Choose from: {}.", s.name(), names())));
                 }
+                out.extend(some);
+                rest = &rest[n..];
             }
         }
         let mut seen = HashSet::new();
         out.retain(|s| seen.insert(*s));
         Ok(out)
+    }
+
+    // ---- profiles ------------------------------------------------------------------------------------
+
+    /// Which way a chain goes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Direction {
+        Both,
+        /// To what the papers cite.
+        Back,
+        /// To what cites the papers.
+        Forward,
+    }
+
+    impl Direction {
+        pub fn parse(s: &str) -> Option<Direction> {
+            Some(match text::fold(s.trim()).as_str() {
+                "both" | "both ways" | "all" => Direction::Both,
+                "back" | "backward" | "backwards" | "references" => Direction::Back,
+                "forward" | "forwards" | "citing" | "citations" => Direction::Forward,
+                _ => return None,
+            })
+        }
+        pub fn want(self) -> Want {
+            Want { references: self != Direction::Forward, citing: self != Direction::Back }
+        }
+    }
+
+    /// The parameters that a person or a project has saved. What somebody types for one command is a profile too, so that
+    /// one rule covers them all: see [`join`]. `None` means that nothing is said about it here.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct Profile {
+        pub services: Option<Vec<Source>>,
+        pub order: Option<Order>,
+        pub most: Option<usize>,
+        /// Empty: nothing is added to a search, not even what another profile always asks for.
+        pub always: Option<String>,
+        pub links: Option<Vec<Source>>,
+        pub direction: Option<Direction>,
+        pub rounds: Option<u8>,
+        pub follow: Option<usize>,
+        pub keep: Option<usize>,
+        /// 0 stands for all.
+        pub show: Option<usize>,
+        pub abstracts: Option<bool>,
+        pub format: Option<Format>,
+    }
+
+    /// What a parameter can be.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Allowed {
+        /// Some of these services, or "library" for none of them.
+        Services(&'static [Source]),
+        One(&'static [&'static str]),
+        /// A whole number, from the first to the second. 0 stands for all.
+        Number(usize, usize),
+        /// A search, or "none".
+        Search,
+    }
+
+    impl fmt::Display for Allowed {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Allowed::Services(all) => {
+                    let names: Vec<&str> = all.iter().map(|s| s.name()).collect();
+                    write!(f, "one or more of {}, or all, or library for your own library alone", names.join(", "))
+                }
+                Allowed::One([first @ .., last]) => write!(f, "{} or {last}", first.join(", ")),
+                Allowed::One([]) => Ok(()),
+                Allowed::Number(0, to) => write!(f, "a number from 1 to {}, or all", text::number(*to as i64)),
+                Allowed::Number(from, to) => write!(f, "a number from {from} to {}", text::number(*to as i64)),
+                Allowed::Search => f.write_str("a search, such as 2015:2026[dp] AND english[la], or none"),
+            }
+        }
+    }
+
+    /// Every parameter: its name, what it can be, and what it is for.
+    const PARAMETERS: [(&str, Allowed, &str); 12] = [
+        ("services", Allowed::Services(&Net::SEARCHABLE), "services that a search asks"),
+        ("order", Allowed::One(&["best", "newest", "oldest", "cited"]), "what comes first in the result of a search"),
+        ("most", Allowed::Number(1, 100_000), "how many papers a search takes from each service"),
+        ("always", Allowed::Search, "what every search and chain is joined to with AND"),
+        ("links", Allowed::Services(&Net::LINKING), "services that a chain asks for citation links"),
+        (
+            "direction",
+            Allowed::One(&["both", "back", "forward"]),
+            "whether a chain goes back to what papers cite, forward to what cites them, or both ways",
+        ),
+        ("rounds", Allowed::Number(1, 5), "rounds of a chain; each further round starts from the best papers of the one before"),
+        ("follow", Allowed::Number(1, 10_000), "how many of the best papers each further round follows"),
+        ("keep", Allowed::Number(1, 10_000), "length of the list that a chain or a search for related papers keeps"),
+        ("show", Allowed::Number(0, 100_000), "how many papers or searches a list shows at once"),
+        ("abstracts", Allowed::One(&["yes", "no"]), "whether lists show abstracts"),
+        ("format", Allowed::One(Format::NAMES), "format of exported references"),
+    ];
+
+    /// The parameter that somebody names.
+    pub(crate) fn parameter(typed: &str) -> Result<(&'static str, Allowed, &'static str)> {
+        let key = text::fold(typed.trim());
+        let one = |s: &str| s.trim_end_matches('s').to_owned();
+        if let Some(p) = PARAMETERS.into_iter().find(|p| one(p.0) == one(&key)) {
+            return Ok(p);
+        }
+        let setting = key.replace([' ', '-'], "_");
+        if settings().any(|s| s.0 == setting) {
+            return Err(Error::input(format!(
+                "\"{typed}\" is a setting of this computer and never part of a profile. Run: lit setup --set {setting}=…"
+            )));
+        }
+        let names = PARAMETERS.map(|p| p.0);
+        let near = text::nearest(&key, names).map_or(String::new(), |n| format!(" Did you mean \"{n}\"?"));
+        Err(Error::input(format!("There is no parameter called \"{typed}\".{near} There are: {}.", names.join(", "))))
+    }
+
+    /// A whole number as people type it, such as "1,000" or "2 rounds".
+    fn amount(typed: &str) -> Option<usize> {
+        let digits = typed.trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace());
+        let parts: Vec<&str> = digits.split([',', ' ']).collect();
+        if parts[1..].iter().any(|p| p.len() != 3) { None } else { parts.concat().parse().ok() }
+    }
+
+    /// A value the way people type it.
+    fn shown(v: &Value) -> String {
+        match v {
+            Value::Null => String::new(),
+            Value::Bool(b) => if *b { "yes" } else { "no" }.to_owned(),
+            Value::Number(n) if n.as_i64() == Some(0) => "all".to_owned(),
+            Value::Number(n) => n.as_i64().map_or_else(|| n.to_string(), text::number),
+            Value::String(s) if s.is_empty() => "none".to_owned(),
+            Value::String(s) => s.clone(),
+            Value::Array(all) if all.is_empty() => "library".to_owned(),
+            Value::Array(all) => {
+                let name = |v: &Value| v.as_str().and_then(Source::parse).map_or_else(|| shown(v), |s| s.name().to_owned());
+                all.iter().map(name).collect::<Vec<_>>().join(", ")
+            }
+            Value::Object(_) => v.to_string(),
+        }
+    }
+
+    impl Profile {
+        /// The program's own values, which count when nobody says anything else.
+        pub fn program() -> Profile {
+            let (s, c) = (Search::default(), Chain::default());
+            Profile {
+                services: Some(s.sources),
+                order: Some(s.order),
+                most: Some(s.limit),
+                always: Some(s.always),
+                links: Some(c.sources),
+                direction: [Direction::Both, Direction::Back, Direction::Forward].into_iter().find(|d| d.want() == c.want),
+                rounds: Some(c.rounds),
+                follow: Some(c.follow),
+                keep: Some(c.limit),
+                show: Some(20),
+                abstracts: Some(false),
+                format: Some(Format::default()),
+            }
+        }
+
+        /// Reads one parameter the way people type it: `services` as "Europe PMC, pubmed", `rounds` as "2 rounds",
+        /// `abstracts` as "yes". An empty text takes the parameter away.
+        pub fn set(&mut self, name: &str, typed: &str) -> Result<()> {
+            let (name, allowed, _) = parameter(name)?;
+            let typed = text::squeeze(&typed.replace('\0', " "));
+            let wrong = || Error::input(format!("\"{name}\" is {allowed}, not \"{typed}\"."));
+            let nothing = ["none", "nothing"].iter().any(|n| typed.eq_ignore_ascii_case(n));
+            let value = match allowed {
+                _ if typed.is_empty() => Value::Null,
+                Allowed::Services(all) => {
+                    let named = services(&typed, all).map_err(|e| Error::input(format!("\"{name}\": {e}")));
+                    json!(named?)
+                }
+                Allowed::One(_) => match name {
+                    "order" => json!(Order::parse(&typed).ok_or_else(wrong)?),
+                    "direction" => json!(Direction::parse(&typed).ok_or_else(wrong)?),
+                    "format" => json!(Format::parse(&typed).ok_or_else(wrong)?),
+                    _ => json!(yes_or_no(&typed).ok_or_else(wrong)?),
+                },
+                Allowed::Number(0, _) if typed.eq_ignore_ascii_case("all") => json!(0),
+                Allowed::Number(from, to) => json!(amount(&typed).filter(|n| (from..=to).contains(n)).ok_or_else(wrong)?),
+                Allowed::Search if nothing => json!(""),
+                Allowed::Search if Query::parse(&typed).is_empty() => return Err(wrong()),
+                Allowed::Search => json!(typed),
+            };
+            let mut all = self.map();
+            all.insert(name.to_owned(), value);
+            *self = serde_json::from_value(Value::Object(all)).map_err(|e| Error::input(format!("\"{name}\": {e}")))?;
+            Ok(())
+        }
+
+        /// What is said here, by the name of the parameter.
+        fn map(&self) -> Map<String, Value> {
+            let Ok(Value::Object(mut all)) = serde_json::to_value(self) else { return Map::new() };
+            all.retain(|_, v| !v.is_null());
+            all
+        }
+
+        /// What was saved, as far as this version of the program knows it, and the rest in words.
+        fn known(saved: &Map<String, Value>) -> (Profile, Vec<String>) {
+            let one = |k: &str, v: &Value| serde_json::from_value::<Profile>(json!({ k: v })).is_ok();
+            let (known, strange): (Map<_, _>, Map<_, _>) = saved.clone().into_iter().partition(|(k, v)| one(k, v));
+            let strange = strange.iter().map(|(k, v)| format!("{k} {}", shown(v))).collect();
+            (serde_json::from_value(Value::Object(known)).unwrap_or_default(), strange)
+        }
+
+        /// A search with these parameters. Its words and projects are left to whoever asks.
+        pub fn search(&self) -> Search {
+            let (p, own) = (self.clone(), Search::default());
+            Search {
+                always: p.always.unwrap_or(own.always),
+                sources: p.services.unwrap_or(own.sources),
+                order: p.order.unwrap_or(own.order),
+                limit: p.most.unwrap_or(own.limit),
+                ..own
+            }
+        }
+
+        /// A chain with these parameters. Its papers, filter and project are left to whoever asks.
+        pub fn chain(&self) -> Chain {
+            let (p, own) = (self.clone(), Chain::default());
+            Chain {
+                always: p.always.unwrap_or(own.always),
+                want: p.direction.map_or(own.want, Direction::want),
+                sources: p.links.unwrap_or(own.sources),
+                rounds: p.rounds.unwrap_or(own.rounds),
+                follow: p.follow.unwrap_or(own.follow),
+                limit: p.keep.unwrap_or(own.limit),
+                ..own
+            }
+        }
+    }
+
+    /// Whose value a parameter has. What counts more comes first.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Whose {
+        /// Typed for this one command.
+        Typed,
+        /// Saved for the project of this name.
+        Project(String),
+        /// Saved by the person.
+        Person,
+        /// The program's own.
+        Program,
+    }
+
+    /// The parameters in force for one command, each with whose value it is.
+    #[derive(Clone, Debug, PartialEq, Serialize)]
+    #[serde(into = "Value")]
+    pub struct Joined {
+        /// Here every parameter has a value.
+        pub values: Profile,
+        /// By the name of the parameter.
+        pub whose: BTreeMap<String, Whose>,
+        /// The parameters that would have another value without the first one that says something about them.
+        pub changed: BTreeSet<String>,
+        /// What is saved and could not be used.
+        pub notes: Vec<String>,
+    }
+
+    /// One parameter for people to see and change.
+    #[derive(Clone, Debug, PartialEq, Serialize)]
+    pub struct Parameter {
+        pub name: &'static str,
+        pub about: &'static str,
+        pub allowed: Allowed,
+        /// The value in force, as [`Profile::set`] reads it.
+        pub value: String,
+        pub whose: Whose,
+    }
+
+    /// Joins profiles in their order: for each parameter the first one counts that says something about it, and in the end
+    /// the program's own value. All front ends go by this order: typed, project, person.
+    pub fn join(profiles: impl IntoIterator<Item = (Whose, Profile)>) -> Joined {
+        let (mut values, mut whose, mut changed) = (Map::new(), BTreeMap::new(), BTreeSet::new());
+        for (owner, p) in profiles.into_iter().chain([(Whose::Program, Profile::program())]) {
+            for (name, value) in p.map() {
+                match values.get(&name) {
+                    None => {
+                        whose.insert(name.clone(), owner.clone());
+                        values.insert(name, value);
+                    }
+                    Some(v) if *v != value => drop(changed.insert(name)),
+                    Some(_) => {}
+                }
+            }
+        }
+        Joined { values: serde_json::from_value(Value::Object(values)).unwrap_or_default(), whose, changed, notes: Vec::new() }
+    }
+
+    impl Joined {
+        /// Reports from now on only the parameters that a command makes use of.
+        pub fn only(mut self, names: &[&str]) -> Joined {
+            self.whose.retain(|n, _| names.contains(&n.as_str()));
+            self
+        }
+
+        /// The parameters that are reported, for a list or a form.
+        pub fn parameters(&self) -> Vec<Parameter> {
+            let values = self.values.map();
+            let one = |(name, allowed, about): (&'static str, Allowed, &'static str)| {
+                let whose = self.whose.get(name)?.clone();
+                Some(Parameter { name, about, allowed, value: shown(values.get(name).unwrap_or(&Value::Null)), whose })
+            };
+            PARAMETERS.into_iter().filter_map(one).collect()
+        }
+    }
+
+    impl From<Joined> for Value {
+        fn from(j: Joined) -> Value {
+            let mut values = j.values.map();
+            let one = |(name, from): (String, Whose)| {
+                let value = values.remove(&name);
+                (name, json!({ "value": value, "from": from }))
+            };
+            json!({ "parameters": j.whose.into_iter().map(one).collect::<Map<_, _>>(), "notes": j.notes })
+        }
+    }
+
+    /// What a change of saved parameters replaces: for each one that it makes different, the value from before as people
+    /// type it. Empty means that nothing was saved.
+    fn replaced(before: &Map<String, Value>, change: &Map<String, Value>) -> Vec<(String, String)> {
+        let old = |name: &String| before.get(name).unwrap_or(&Value::Null);
+        change.iter().filter(|(n, v)| old(n) != *v).map(|(n, _)| (n.clone(), shown(old(n)))).collect()
+    }
+
+    impl Library {
+        /// The parameters in force for one command: what was typed for it, then what is saved for the project that it names,
+        /// then what the person has saved, and in the end the program's own. A command can name several projects; then none
+        /// of theirs count.
+        pub async fn profile(&self, typed: Profile, projects: &[i32]) -> Result<Joined> {
+            let mut saved = Vec::new();
+            for p in projects.iter().collect::<BTreeSet<_>>() {
+                saved.extend(self.db.profile(Some(*p)).await?);
+            }
+            let mut notes = Vec::new();
+            if projects.iter().any(|p| *p != projects[0]) && !saved.is_empty() {
+                let names: Vec<String> = saved.drain(..).filter_map(|s| s.project).map(|n| format!("\"{n}\"")).collect();
+                notes.push(format!("You named several projects, so what is saved for {} does not count here.", names.join(" and ")));
+            }
+            saved.extend(self.db.profile(None).await?);
+            let mut all = vec![(Whose::Typed, typed)];
+            for s in saved {
+                let owner = s.project.map_or(Whose::Person, Whose::Project);
+                let (profile, strange) = Profile::known(&s.params);
+                if !strange.is_empty() {
+                    notes.push(format!(
+                        "This version of the program cannot use all of {}, so this was left out: {}.",
+                        words::whose(&owner),
+                        strange.join("; ")
+                    ));
+                }
+                all.push((owner, profile));
+            }
+            Ok(Joined { notes, ..join(all) })
+        }
+
+        /// Saves parameters for a project, or for the person, as they were typed: see [`Profile::set`]. An empty text takes a
+        /// parameter away. Either all of them are saved or, when one is wrong, none. Returns what this replaces: to undo it,
+        /// save that again.
+        pub async fn set_profile(&self, project: Option<i32>, changes: &[(String, String)]) -> Result<Vec<(String, String)>> {
+            let there = self.db.profile(project).await?.map(|s| s.params).unwrap_or_default();
+            let (mut change, mut wrong) = (Map::new(), Vec::new());
+            for (name, typed) in changes {
+                let mut one = Profile::default();
+                match one.set(name, typed) {
+                    Ok(()) if typed.trim().is_empty() => drop(change.insert(parameter(name)?.0.to_owned(), Value::Null)),
+                    Ok(()) => change.extend(one.map()),
+                    // What another version of the program saved can be taken away.
+                    Err(_) if typed.trim().is_empty() && there.contains_key(name) => drop(change.insert(name.clone(), Value::Null)),
+                    Err(e) => wrong.push(e.to_string()),
+                }
+                if let Some(always) = one.always {
+                    let q = self.db.widened(&always).await?;
+                    if q.was_changed() {
+                        let why: Vec<String> = q.notes.into_iter().map(|n| n.text).collect();
+                        wrong.push(format!("\"always\" is not clear: {}", why.join(" ")));
+                    }
+                }
+            }
+            if !wrong.is_empty() {
+                return Err(Error::input(format!("{}\nNothing was changed.", wrong.join("\n"))));
+            }
+            self.db.set_profile(project, &change).await?;
+            Ok(replaced(&there, &change))
+        }
+
+        /// Gives a project the parameters of another one, in place of its own. `None` stands for the person, on both sides.
+        /// Returns what this replaces, as [`Library::set_profile`] does, and what there is to know about it.
+        pub async fn copy_profile(&self, from: Option<i32>, to: Option<i32>) -> Result<(Vec<(String, String)>, Option<String>)> {
+            let Some(saved) = self.db.profile(from).await? else {
+                return Err(Error::input("There is nothing to copy: no parameters are saved there."));
+            };
+            let old = self.db.profile(to).await?.map(|s| s.params).unwrap_or_default();
+            let mut change: Map<String, Value> = old.keys().map(|name| (name.clone(), Value::Null)).collect();
+            change.extend(saved.params.clone());
+            self.db.set_profile(to, &change).await?;
+            let private: Vec<i32> = self.db.projects().await?.into_iter().filter(|p| p.private).map(|p| p.id).collect();
+            let closed = |p: Option<i32>| p.is_some_and(|p| private.contains(&p));
+            let always = Profile::known(&saved.params).0.always.filter(|a| !a.is_empty() && closed(from) && !closed(to));
+            let note = always
+                .map(|a| format!("They come from a private project. From now on searches that are sent hold what it always asks for: {a}"));
+            Ok((replaced(&old, &change), note))
+        }
     }
 
     // ---- lists ---------------------------------------------------------------------------------------
@@ -26910,7 +27470,8 @@ pub mod library {
             let reasons = match run.kind {
                 RunKind::Search => {
                     let asked = run.detail.get("reports").and_then(|r| r.as_array()).map_or(0, Vec::len);
-                    Reasons::search(self.db.widened(&run.typed).await?, &hits, asked > 2, places)
+                    let ask: Search = serde_json::from_value(part("ask")).unwrap_or_default();
+                    Reasons::search(self.reads(&run.typed, &ask.always).await?, &hits, asked > 2, places)
                 }
                 RunKind::Chain => {
                     let mut ask: Chain = serde_json::from_value(part("ask")).unwrap_or_default();
@@ -27296,10 +27857,11 @@ pub mod library {
 #[cfg(feature = "native")]
 pub mod words {
     use crate::chain::Linked;
-    use crate::db::{Flow, Hit, Item, Judged, Retraction, Run, RunKind, Stats, Verdict, Vocabulary};
+    use crate::db::{Flow, Hit, Item, Judged, Retraction, Run, RunKind, Saved, Stats, Verdict, Vocabulary};
     use crate::ids::Id;
     use crate::library::{
-        Chain, Chained, Check, Checked, Coverage, Fetched, Found, Imported, ReadText, Relative, Report, Row, Shown, Standing,
+        Chain, Chained, Check, Checked, Coverage, Fetched, Found, Imported, Joined, Parameter, ReadText, Relative, Report, Row, Shown,
+        Standing, Whose,
     };
     use crate::model::{Kind, Source, Work};
     use crate::net::Sent;
@@ -27364,7 +27926,7 @@ pub mod words {
 
     /// Advice for the terminal, and what a page and a program are told in its place. What ends in a line break takes the
     /// rest of the line with it.
-    const ADVICE: [[&str; 3]; 29] = [
+    const ADVICE: [[&str; 3]; 31] = [
         [
             "add for example: --most 5000",
             "put a larger number, such as 5000, into the field “Most citing papers to read for each paper”.",
@@ -27396,8 +27958,8 @@ pub mod words {
         ],
         ["To list what was excluded: lit list ", "What was excluded is in the list ", "What was excluded is in "],
         ["for example: lit search heart failure", "for example: heart failure", "for example: heart failure"],
-        ["Use: --in europepmc", "Tick Europe PMC.", "Name europepmc."],
-        [": --in openalex,semanticscholar", ". Tick these.", ". Name openalex and semanticscholar."],
+        ["Use: europepmc", "Tick Europe PMC.", "Name europepmc."],
+        ["Use: openalex, semanticscholar", "Tick these.", "Name openalex and semanticscholar."],
         ["use: lit import", "choose the file on the page “Files”.", "import the file."],
         ["it is with --as.", "it is in the field “Which paper is it?”.", "it is with \"paper\"."],
         [
@@ -27426,6 +27988,8 @@ pub mod words {
         ],
         ["Try: lit fetch, or lit read file.pdf", "Get it, or read a file in.", "Get it, or read a file in."],
         ["Choose with: lit confirm\n", "Choose below.", "To choose, confirm one of them."],
+        ["Correct it with: lit profile set always", "Correct it on the page “Profile”.", "Correct it in the profile."],
+        ["add --no-profile.", "tick “Without my profile”.", "set \"no_profile\" to true."],
     ];
 
     impl Reader {
@@ -27774,11 +28338,12 @@ pub mod words {
         out
     }
 
-    /// How far a chain that began with `own` papers has reached, and what may be missing. `only` is its filter.
+    /// How far a chain that began with `own` papers has reached, and what may be missing. `only` says what they had
+    /// to match, see [`narrowed`].
     pub fn chained(r: &Chained, own: usize, only: &str) -> Vec<Point> {
         let mut out = vec![Point::new(format!("Started from {}. Their links lead to {}.", papers(own), papers(r.total)))];
         if let Some(m) = r.matching {
-            out.push(Point::new(format!("{} of the {} compared match \"{only}\".", number(m), number(r.judged))));
+            out.push(Point::new(format!("{} of the {} compared match {only}.", number(m), number(r.judged))));
         }
         out.extend(r.coverage.iter().map(coverage));
         if r.coverage.iter().any(|c| c.notes.iter().any(|n| n.0.contains("the newest"))) {
@@ -28017,9 +28582,65 @@ pub mod words {
         out
     }
 
+    /// Whose parameters these are.
+    pub fn whose(w: &Whose) -> String {
+        match w {
+            Whose::Typed => "what you typed".to_owned(),
+            Whose::Project(name) => format!("the profile of \"{name}\""),
+            Whose::Person => "your profile".to_owned(),
+            Whose::Program => "the program".to_owned(),
+        }
+    }
+
+    /// Which saved parameters made a difference to what was done, in one line for each profile, and what could not be used.
+    pub fn saved(j: &Joined) -> Vec<String> {
+        let mut all = j.parameters();
+        all.retain(|p| j.changed.contains(p.name) && matches!(p.whose, Whose::Project(_) | Whose::Person));
+        all.sort_by_key(|p| (p.whose == Whose::Person, p.name != "always"));
+        let line = |some: &[Parameter]| format!("From {}: {}.", whose(&some[0].whose), values(some));
+        all.chunk_by(|a, b| a.whose == b.whose).map(line).chain(j.notes.iter().cloned()).collect()
+    }
+
+    /// Parameters with their values, in one line.
+    pub fn values<'a>(some: impl IntoIterator<Item = &'a Parameter>) -> String {
+        some.into_iter().map(|p| format!("{} {}", p.name, p.value)).collect::<Vec<_>>().join("; ")
+    }
+
+    /// All parameters of the person, or of the project of this name, and what each is for. In brackets stands what counts
+    /// where nothing is saved. `saved` says when that was changed, and by whom.
+    pub fn profile(j: &Joined, project: Option<&str>, saved: Option<&Saved>) -> Vec<Point> {
+        let head = match (project, saved) {
+            (None, None) => "You have saved no parameters yet.".to_owned(),
+            (None, Some(s)) => format!("Your parameters, changed {}.", when(&s.at)),
+            (Some(p), None) => format!("\"{p}\" has no parameters of its own yet."),
+            (Some(p), Some(s)) => format!("Parameters of \"{p}\", changed by {} {}.", s.by, when(&s.at)),
+        };
+        let one = |p: &Parameter| {
+            let value = match &p.whose {
+                Whose::Project(_) => p.value.clone(),
+                Whose::Person if project.is_none() => p.value.clone(),
+                Whose::Program => format!("({})", p.value),
+                other => format!("({}, from {})", p.value, whose(other)),
+            };
+            Point::with(format!("{}: {value}", p.name), [p.about.to_owned()])
+        };
+        let head = Point::new(format!("{head} In brackets stands what counts where nothing is saved."));
+        std::iter::once(head).chain(j.parameters().iter().map(one)).chain(j.notes.iter().map(Point::new)).collect()
+    }
+
+    /// What a profile added to an earlier search or chain.
+    fn always(r: &Run) -> Option<&str> {
+        r.detail.pointer("/ask/always").and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+
+    /// What was typed for an earlier search or chain, and what a profile added to it.
+    pub fn asked(r: &Run) -> String {
+        always(r).map_or_else(|| r.typed.clone(), |a| format!("{}, always {a}", r.typed))
+    }
+
     /// An earlier search, chain or import in one line.
     pub fn past(r: &Run) -> String {
-        format!("{} {}: {} ({}, found {})", run_name(r.kind), r.id, r.typed, when(&r.at), found_by(r))
+        format!("{} {}: {} ({}, found {})", run_name(r.kind), r.id, asked(r), when(&r.at), found_by(r))
     }
 
     /// How many papers an earlier search or chain found. A chain can meet far more than it lists.
@@ -28074,13 +28695,20 @@ pub mod words {
     /// Where the data come from. The U.S. National Library of Medicine asks for the address to be shown.
     pub const SOURCE: &str = "PubMed and MeSH data come from the U.S. National Library of Medicine; its terms: https://www.ncbi.nlm.nih.gov/About/disclaimer.html";
 
+    /// What the papers of a chain had to match: the search typed for it, and what a profile always asks for.
+    pub fn narrowed(a: &Chain) -> String {
+        let both = [&a.filter, &a.always].into_iter().filter(|s| !s.trim().is_empty()).map(|s| format!("\"{s}\""));
+        both.collect::<Vec<_>>().join(" and ")
+    }
+
     /// How an earlier search, chain or import was done, from what was written down about it.
     pub fn run(r: &Run) -> Vec<Point> {
         let mut out = vec![
             Point::new(format!("{} {}, {} by {}", run_name(r.kind), r.id, when(&r.at), r.who)),
             Point::new(format!("Typed: {}", r.typed)),
-            Point::new(format!("Found: {}", found_by(r))),
         ];
+        out.extend(always(r).map(|a| Point::new(format!("From a profile: always {a}"))));
+        out.push(Point::new(format!("Found: {}", found_by(r))));
         if let Some(q) = r.detail.get("read_as").and_then(Value::as_str) {
             out.push(Point::new(format!("Read as: {q}")));
         }
@@ -28104,7 +28732,7 @@ pub mod words {
         let ask = r.detail.get("ask").and_then(|a| serde_json::from_value::<Chain>(a.clone()).ok());
         if let Some(a) = ask.filter(|_| r.kind == RunKind::Chain) {
             if let Some(m) = count("matching") {
-                out.push(Point::new(format!("Of these match \"{}\": {}", a.filter, papers(m))));
+                out.push(Point::new(format!("Of these match {}: {}", narrowed(&a), papers(m))));
             }
             let way = match (a.want.references, a.want.citing) {
                 (true, false) => "only what they cite",
@@ -28136,12 +28764,12 @@ pub mod words {
 pub mod cli {
     use super::*;
     use crate::db::{Concept, Project, RunKind, Stage, Verdict};
-    use crate::export::Format;
     use crate::ids::Id;
-    use crate::library::{self, Chain, Config, Library, LoadPubMed, ReadText, Search, Tell, is_pointer, services};
-    use crate::model::{Part, Source, Work};
-    use crate::net::{Key, Net, Want};
-    use crate::query::Order;
+    use crate::library::{
+        self, Allowed, Chain, Config, Joined, Library, LoadPubMed, Profile, ReadText, Search, Tell, Whose, is_pointer, join,
+    };
+    use crate::model::{Part, Work};
+    use crate::net::Key;
     use crate::text::number;
     use crate::words::{self, Point, Reasons, many, names, papers, run_name, title, when};
     use clap::{Args, Parser, Subcommand};
@@ -28171,6 +28799,7 @@ pub mod cli {
   lit check manuscript.pdf                      is anything it cites retracted?
   lit add 1-10 to Heart review                  put papers into a project
   lit export project:\"Heart review\" --as ris    for EndNote, Zotero or Mendeley
+  lit profile set services pubmed, europe pmc   what you do not want to type each time
 
 A paper can be named by its number in the last list (3, 2-5, all), a PubMed or PMC number (pmid:123, PMC123),
 a DOI, a trial number, or as a group: project:Name, included:Name, tag:Name, run:12.
@@ -28209,6 +28838,20 @@ private project is ever sent unless you add --online. \"lit sent\" lists every r
         /// Do not report progress
         #[arg(long, global = true)]
         quiet: bool,
+        /// Leave saved parameters out this time, your own and those of projects
+        #[arg(long, global = true)]
+        no_profile: bool,
+    }
+
+    /// Help for an option that a profile can set too.
+    fn about(name: &str) -> String {
+        let all = join([]).parameters();
+        let Some(p) = all.iter().find(|p| p.name == name) else { return String::new() };
+        let text = match name {
+            "direction" => "Both ways, whatever your profile says".to_owned(),
+            _ => format!("{}{}: {}", p.about[..1].to_uppercase(), &p.about[1..], p.allowed),
+        };
+        format!("{text} [default: from your profile, or {}]", p.value)
     }
 
     #[derive(Debug, Subcommand)]
@@ -28238,6 +28881,8 @@ Services: pubmed, europepmc (with preprints), openalex, crossref, semanticschola
             /// Numbers of the last list (3, 2-5, all), PubMed numbers, DOIs, or a group such as project:Name
             #[arg(required = true)]
             papers: Vec<String>,
+            #[arg(long, value_name = "N", help = about("keep"))]
+            keep: Option<String>,
             /// Put the papers found into this project
             #[arg(long, alias = "into", value_name = "PROJECT")]
             to: Option<String>,
@@ -28315,6 +28960,25 @@ lit project rename Heart review to Cardiac review
 lit project private Heart review     or: lit project public Heart review
 lit project delete Heart review      the papers stay in your library")]
         Project(ProjectArgs),
+        /// Show or save what you do not want to type each time, for yourself or for a project
+        ///
+        /// What you type for a command always counts first. After that comes what is saved for the project that the command
+        /// names, then what you have saved for yourself, and in the end the program's own.
+        #[command(
+            alias = "profiles",
+            after_help = "lit profile                                   your parameters, those of the program in brackets
+lit profile set services pubmed, europe pmc   for yourself
+lit profile set always 2015:2026[dp] for Heart review
+lit profile Heart review                      those of the project
+lit profile unset always                      or: lit profile unset always for Heart review
+lit profile copy Heart review to Cardiac review
+lit profile copy mine to Heart review
+Add --no-profile to a command to leave out what is saved."
+        )]
+        Profile {
+            /// "set", "unset" or "copy" with what belongs to it, or the name of a project
+            words: Vec<String>,
+        },
         /// Put papers into a project: lit add 3 5-7 to Heart review
         Add {
             /// Papers, "to", and the project
@@ -28381,8 +29045,7 @@ lit concept delete gliosis")]
             /// Numbers of the last list (3, 2-5, all), PubMed numbers, DOIs, or a group such as project:Name
             #[arg(required = true)]
             papers: Vec<String>,
-            /// ris, bibtex, csl, csv, json, apa, vancouver or ids
-            #[arg(long = "as", alias = "format", value_name = "FORMAT")]
+            #[arg(long = "as", alias = "format", value_name = "FORMAT", help = about("format"))]
             format: Option<String>,
             /// File to write; without it the references are printed
             #[arg(long, short, alias = "output", value_name = "FILE")]
@@ -28398,9 +29061,8 @@ lit concept delete gliosis")]
             /// Only those done for this project
             #[arg(long, value_name = "PROJECT")]
             project: Option<String>,
-            /// How many to list
-            #[arg(long, default_value_t = 20, value_name = "N")]
-            show: i64,
+            #[arg(long, value_name = "N", help = about("show"))]
+            show: Option<String>,
         },
         /// List what was sent to which service
         Sent {
@@ -28451,15 +29113,28 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
     /// How to show a list of papers.
     #[derive(Clone, Debug, Args)]
     struct View {
-        /// How many papers to show; 0 shows all
-        #[arg(long, alias = "limit", default_value_t = 20, value_name = "N")]
-        show: usize,
+        #[arg(long, alias = "limit", value_name = "N", help = about("show"))]
+        show: Option<String>,
         /// Number to start from
         #[arg(long, default_value_t = 1, value_name = "N")]
         from: usize,
-        /// Show the abstracts too
-        #[arg(long)]
-        abstracts: bool,
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "yes", value_name = "yes|no", help = about("abstracts"))]
+        abstracts: Option<String>,
+    }
+
+    impl View {
+        fn options(&self) -> [(&str, &Option<String>); 2] {
+            [("show", &self.show), ("abstracts", &self.abstracts)]
+        }
+    }
+
+    /// What was typed for one command, as a profile: for each parameter the option that sets it.
+    fn typed<'a>(options: impl IntoIterator<Item = (&'a str, &'a Option<String>)>) -> Result<Profile> {
+        let mut p = Profile::default();
+        for (name, value) in options {
+            p.set(name, value.as_deref().unwrap_or_default())?;
+        }
+        Ok(p)
     }
 
     #[derive(Debug, Args)]
@@ -28467,15 +29142,12 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         /// What to look for
         #[arg(required = true)]
         words: Vec<String>,
-        /// Services to ask, separated by commas, or "all"
-        #[arg(long = "in", value_name = "SERVICES", default_value = "pubmed")]
-        services: String,
-        /// best, newest, oldest or cited
-        #[arg(long, default_value = "best", value_name = "ORDER")]
-        order: String,
-        /// How many papers to take from each service
-        #[arg(long, default_value_t = 100, value_name = "N")]
-        most: usize,
+        #[arg(long = "in", value_name = "SERVICES", help = about("services"))]
+        services: Option<String>,
+        #[arg(long, value_name = "ORDER", help = about("order"))]
+        order: Option<String>,
+        #[arg(long, value_name = "N", help = about("most"))]
+        most: Option<String>,
         /// Search only the papers of this project
         #[arg(long, value_name = "PROJECT")]
         within: Option<String>,
@@ -28501,23 +29173,24 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         #[arg(required = true)]
         papers: Vec<String>,
         /// Only what they cite
-        #[arg(long, conflicts_with = "forward")]
+        #[arg(long, conflicts_with_all = ["forward", "both"])]
         back: bool,
         /// Only what cites them
-        #[arg(long)]
+        #[arg(long, conflicts_with = "both")]
         forward: bool,
-        /// Follow the best papers of each round again, up to 5 rounds
-        #[arg(long, default_value_t = 1, value_name = "N")]
-        rounds: u8,
+        #[arg(long, help = about("direction"))]
+        both: bool,
+        #[arg(long, value_name = "N", help = about("rounds"))]
+        rounds: Option<String>,
+        #[arg(long, value_name = "N", help = about("follow"))]
+        follow: Option<String>,
         /// Only papers that match this search
         #[arg(long, value_name = "SEARCH", default_value = "")]
         only: String,
-        /// Services to ask for links, separated by commas, or "all"
-        #[arg(long = "in", value_name = "SERVICES")]
-        services: Option<String>,
-        /// Length of the list to keep
-        #[arg(long, default_value_t = 100, value_name = "N")]
-        keep: usize,
+        #[arg(long = "in", value_name = "SERVICES", help = about("links"))]
+        links: Option<String>,
+        #[arg(long, value_name = "N", help = about("keep"))]
+        keep: Option<String>,
         /// Most citing papers to read for each paper [default: as many as the service gives away]
         #[arg(long, default_value_t = 0, hide_default_value = true, value_name = "N")]
         most: usize,
@@ -28571,7 +29244,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         /// Address of the PostgreSQL database, such as postgresql://name:password@localhost/lit
         #[arg(long, value_name = "ADDRESS")]
         database: Option<String>,
-        /// Name under which your searches and judgements are kept
+        /// Name under which your searches, judgements and parameters are kept
         #[arg(long)]
         name: Option<String>,
         /// Change any setting: --set email=me@example.org
@@ -28581,10 +29254,10 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
 
     // ---- reading what was typed ----------------------------------------------------------------------
 
-    const COMMANDS: [&str; 34] = [
+    const COMMANDS: [&str; 36] = [
         "search", "find", "again", "chain", "related", "list", "last", "show", "read", "fetch", "confirm", "check", "project", "add",
         "remove", "screen", "include", "exclude", "maybe", "undecide", "note", "tag", "untag", "concept", "import", "export", "history",
-        "sent", "load", "index", "status", "setup", "help", "projects",
+        "sent", "load", "index", "status", "setup", "help", "projects", "profile", "profiles",
     ];
     const LOADS: [&str; 6] = ["basics", "mesh", "genes", "journals", "retractions", "pubmed"];
 
@@ -28595,7 +29268,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         let Some(first) = rest.first() else { return true };
         let file = |w: &&str| w.contains(['.', '/', '\\', '~']) || Path::new(w).exists();
         match command {
-            "status" | "setup" | "index" | "sent" => false,
+            "status" | "setup" | "index" | "sent" | "profiles" => false,
             "history" => first.trim_start_matches('#').parse::<u32>().is_ok(),
             "help" => COMMANDS.contains(first),
             "load" => rest.len() == 1 || LOADS.contains(&first.to_lowercase().as_str()),
@@ -28636,7 +29309,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         while let Some(a) = args.get(at).and_then(|a| a.to_str()) {
             match a {
                 "--settings" => at += 2,
-                "--json" | "--offline" | "--online" | "--quiet" => at += 1,
+                "--json" | "--offline" | "--online" | "--quiet" | "--no-profile" => at += 1,
                 a if a.starts_with("--settings=") => at += 1,
                 "-h" | "--help" | "-V" | "--version" => return as_is(args),
                 _ => break,
@@ -28655,7 +29328,8 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         }
         if COMMANDS.contains(&typed.as_str()) {
             let chain = |w: &String| {
-                ["--back", "--forward", "--rounds", "--only", "--keep", "--fresh"].iter().any(|o| w.split('=').next() == Some(*o))
+                let options = ["--back", "--forward", "--both", "--rounds", "--follow", "--only", "--keep", "--fresh"];
+                options.iter().any(|o| w.split('=').next() == Some(*o))
             };
             if makes_sense(&typed, &rest) || typed == "chain" && words.iter().any(chain) {
                 args[at] = if typed == "projects" { "project".into() } else { typed.into() };
@@ -28674,7 +29348,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         let near = COMMANDS.iter().find(|c| {
             let fits = match **c {
                 "search" => !rest.is_empty(),
-                "status" | "setup" | "history" => rest.is_empty(),
+                "status" | "setup" | "history" | "profile" => rest.is_empty(),
                 _ => rest.first().is_some_and(|w| is_pointer(w)),
             };
             typed.len() >= 4 && c.len() >= 4 && fits && typed.starts_with(&c[..1]) && slip(&typed, c)
@@ -28694,7 +29368,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
     /// `lit add 3 --to Heart review` and `lit import refs.ris to Heart review` are understood.
     fn connect(args: &mut Vec<OsString>, at: usize) {
         match args[at].to_str().unwrap_or_default() {
-            "add" | "remove" | "include" | "exclude" | "maybe" | "undecide" | "tag" | "untag" => {
+            "add" | "remove" | "include" | "exclude" | "maybe" | "undecide" | "tag" | "untag" | "profile" => {
                 let mut i = at + 1;
                 while i < args.len() {
                     let word = args[i].to_string_lossy().into_owned();
@@ -28704,6 +29378,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                         "--from" => "from",
                         "--in" | "--project" => "in",
                         "--as" => "as",
+                        "--for" => "for",
                         _ => {
                             i += 1;
                             continue;
@@ -28819,6 +29494,14 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
     fn written(points: &[Point]) -> String {
         points.iter().map(Point::to_string).collect()
     }
+
+    /// An answer that says first which saved parameters made a difference, and in the data where each value came from.
+    fn with(p: &Joined, mut json: Value, text: String) -> Answer {
+        let said: String = words::saved(p).iter().map(|l| format!("{l}\n")).collect();
+        json["profile"] = json!(p);
+        Answer { text: said + &text, json }
+    }
+
     fn notes(s: &mut String, notes: &[String]) {
         words::notes(notes).for_each(|n| s.push_str(&n.to_string()));
     }
@@ -28884,6 +29567,27 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         json: bool,
         /// The person has allowed this command to send.
         online: bool,
+        /// Saved parameters are left out of this command.
+        bare: bool,
+        quiet: bool,
+    }
+
+    /// How many papers are shown at once.
+    fn at_once(p: &Profile) -> usize {
+        p.show.filter(|n| *n > 0).unwrap_or(usize::MAX)
+    }
+
+    /// How long a list has to be: as long as it is to be kept. A wish to see more makes it longer only when it counts more
+    /// than that: typed more than saved, and saved more than the program's own.
+    fn length(p: &mut Joined, from: usize) -> usize {
+        let keep = p.values.keep.unwrap_or(0);
+        let last = from.saturating_add(p.values.show.unwrap_or(0)).saturating_sub(1);
+        let shown = if from > 1 { Some(&Whose::Typed) } else { p.whose.get("show") };
+        if last <= keep || shown >= p.whose.get("keep") {
+            return keep;
+        }
+        p.changed.remove("keep");
+        last
     }
 
     /// Waits until the person or the computer asks the program to stop. Returns the exit code that says who did.
@@ -28931,7 +29635,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             eprintln!("\nStopped. Everything stored so far is kept.");
             std::process::exit(code);
         });
-        let app = App { lib, config, file, json: cli.all.json, online: cli.all.online };
+        let app = App { lib, config, file, json: cli.all.json, online: cli.all.online, bare: cli.all.no_profile, quiet };
         if let Some((command, words)) = guess.filter(|_| !app.online) {
             app.may_be_sent(&command, &words).await?;
         }
@@ -28960,7 +29664,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 Command::Search(a) => self.search(a).await,
                 Command::Again { run, view } => self.again(run, &view).await,
                 Command::Chain(a) => self.chain(a).await,
-                Command::Related { papers, to, view } => self.related(&papers, to, &view).await,
+                Command::Related { papers, keep, to, view } => self.related(&papers, &keep, to, &view).await,
                 Command::List { papers, view } => self.list(&papers, &view).await,
                 Command::Show { papers, text, references, quotes } => self.show(&papers, text, references, quotes).await,
                 Command::Read { files, paper, to } => self.read(&files, paper, to).await,
@@ -28972,6 +29676,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 }
                 Command::Check { papers } => self.check(&papers).await,
                 Command::Project(a) => self.project(a).await,
+                Command::Profile { words } => self.profile(&words).await,
                 Command::Add { words } => self.add(&words).await,
                 Command::Remove { words } if matches!(&words[..], [t, n] | [_, t, n] if t.eq_ignore_ascii_case("text") && n.parse::<i32>().is_ok()) =>
                 {
@@ -29033,6 +29738,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let kind = if p.private { "a private project" } else { "a project" };
             let instead = match command {
                 "" | "list" | "last" | "show" | "status" | "help" => format!("lit project {}", p.name),
+                "profiles" => format!("lit profile {}", p.name),
                 c => format!("lit {c} project:{}", p.name),
             };
             let all = if command.is_empty() { words.to_owned() } else { format!("{command} {words}") };
@@ -29091,17 +29797,39 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             Ok((self.pick(&which, Some(project.id)).await?, project))
         }
 
+        /// The parameters in force for a command: what was typed for it, and what is saved for the projects that it names
+        /// and for the person.
+        async fn joined(&self, typed: Profile, projects: &[i32]) -> Result<Joined> {
+            if self.bare { Ok(join([(Whose::Typed, typed)])) } else { self.lib.profile(typed, projects).await }
+        }
+
+        /// The projects that a command names: the one that its papers are meant for, or else those that they are named by.
+        async fn projects(&self, into: Option<i32>, words: &[String]) -> Vec<i32> {
+            match into {
+                Some(p) => vec![p],
+                None => self.lib.projects_in(words).await,
+            }
+        }
+
         /// Part of a list of papers, as text and as data, with the reasons for each. From now on, numbers stand for the
         /// papers of this list.
-        async fn page(&self, ids: &[i32], view: &View, why: &Reasons) -> Result<(String, Vec<Value>)> {
+        async fn page(&self, ids: &[i32], from: usize, p: &mut Joined, why: &Reasons) -> Result<(String, Vec<Value>)> {
             self.lib.db.set_shown(ids).await?;
-            let from = view.from.max(1) - 1;
-            let some: Vec<i32> = ids.iter().copied().skip(from).take(if view.show == 0 { usize::MAX } else { view.show }).collect();
+            let from = from.max(1) - 1;
+            let most = at_once(&p.values);
+            let some: Vec<i32> = ids.iter().copied().skip(from).take(most).collect();
+            // What is saved about lists is worth a word only when this one looks different because of it.
+            if ids.len().saturating_sub(from) <= most.min(at_once(&Profile::program())) {
+                p.changed.remove("show");
+            }
+            if some.is_empty() {
+                p.changed.remove("abstracts");
+            }
             let (mut text, mut data, mut bare) = (String::new(), Vec::new(), false);
             for r in self.lib.rows(&some, from + 1).await? {
                 let (lines, more) = r.paper.as_ref().map(|w| why.of(w)).unwrap_or_default();
                 bare |= r.paper.is_none();
-                text.push_str(&words::row(&r, lines, view.abstracts).to_string());
+                text.push_str(&words::row(&r, lines, p.values.abstracts == Some(true)).to_string());
                 data.push(r.data(more));
             }
             if bare {
@@ -29119,17 +29847,21 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         // ---- finding ----------------------------------------------------------------------------------
 
         async fn search(&self, a: SearchArgs) -> Result<Answer> {
-            let typed = as_typed(&a.words);
-            let sources = services(&a.services, &Net::SEARCHABLE)?;
+            let options = [("services", &a.services), ("order", &a.order), ("most", &a.most)];
+            let typed = typed(options.into_iter().chain(a.view.options()))?;
+            let (within, into) = (self.project_id(&a.within).await?, self.project_id(&a.to).await?);
+            let p = self.joined(typed, into.or(within).as_slice()).await?;
+            let mut ask = Search { typed: as_typed(&a.words), within, into, strict: a.strict, ..p.values.search() };
             if a.preview {
-                return self.preview(&typed, &sources, a.strict).await;
+                return self.preview(&ask, p.only(&["always", "services"])).await;
             }
-            let order = Order::parse(&a.order)
-                .ok_or_else(|| Error::input(format!("\"{}\" is no order. Choose best, newest, oldest or cited.", a.order)))?;
-            let within = self.project_id(&a.within).await?;
-            let into = self.project_id(&a.to).await?;
-            let sources = if self.lib.net.is_offline() && !self.lib.may_send { Vec::new() } else { sources };
-            let found = self.lib.search(&Search { typed, sources, order, limit: a.most, within, into, strict: a.strict }).await?;
+            if self.lib.net.is_offline() && !self.lib.may_send {
+                ask.sources.clear();
+            }
+            let found = self.lib.search(&ask).await?;
+            // The last report is that of the library itself.
+            let asked = if found.reports.len() > 1 { "services" } else { "" };
+            let mut p = p.only(&["always", asked, "order", "most", "show", "abstracts"]);
 
             let mut s = written(&words::found(&found));
             let ids: Vec<i32> = found.hits.iter().map(|h| h.id).collect();
@@ -29137,21 +29869,21 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 put!(s, "\n{}, search {}:\n", papers(ids.len()), found.run.id);
             }
             let why = Reasons::search(found.query.clone(), &found.hits, found.reports.len() > 2, a.places);
-            let (list, data) = self.page(&ids, &a.view, &why).await?;
+            let (list, data) = self.page(&ids, a.view.from, &mut p, &why).await?;
             s.push_str(&list);
-            Ok(Answer { json: json!({ "search": found, "papers": data }), text: s })
+            Ok(with(&p, json!({ "search": found, "papers": data }), s))
         }
 
-        async fn preview(&self, typed: &str, sources: &[Source], strict: bool) -> Result<Answer> {
-            let q = self.lib.db.widened(typed).await?;
+        async fn preview(&self, ask: &Search, p: Joined) -> Result<Answer> {
+            let q = self.lib.reads(&ask.typed, &ask.always).await?;
             let mut s = format!("Read as:\n{}", q.explain());
             let mut texts: Vec<String> = q.notes.iter().map(|n| n.text.clone()).collect();
-            if strict && q.was_changed() {
+            if ask.strict && q.was_changed() {
                 texts.push("With --strict this search would be refused, because I had to repair it.".to_owned());
             }
             notes(&mut s, &texts);
             let mut data = Vec::new();
-            for source in sources {
+            for source in &ask.sources {
                 let t = q.for_service(*source);
                 put!(
                     s,
@@ -29163,7 +29895,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 data.push(json!({ "service": source, "query": t.query, "left_out": t.losses }));
             }
             s.push_str("\nNothing was sent.\n");
-            Ok(Answer { json: json!({ "read_as": q.explain(), "canonical": q.canonical(), "notes": texts, "services": data }), text: s })
+            Ok(with(&p, json!({ "read_as": q.explain(), "canonical": q.canonical(), "notes": texts, "services": data }), s))
         }
 
         async fn again(&self, run: Option<i32>, view: &View) -> Result<Answer> {
@@ -29178,71 +29910,81 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 Some(n) => n,
                 None => last.await?,
             };
+            let typed = typed(view.options())?;
             let (found, new) = self.lib.again(run).await?;
+            // The search itself is repeated with the parameters that it had.
+            let mut p = self.joined(typed, found.run.project.as_slice()).await?.only(&["show", "abstracts"]);
             let mut s = String::new();
             found.reports.iter().for_each(|r| s.push_str(&words::report(r).to_string()));
-            put!(s, "\nNew since the earlier runs of \"{}\": {}.\n", found.run.typed, papers(new.len()));
+            put!(s, "\nNew since the earlier runs of \"{}\": {}.\n", words::asked(&found.run), papers(new.len()));
             if new.is_empty() {
                 put!(s, "Your last list stays as it was. All that this search finds: lit list run:{}", found.run.id);
-                return Ok(Answer { json: json!({ "search": found, "new": [] }), text: s });
+                p.changed.clear();
+                return Ok(with(&p, json!({ "search": found, "new": [] }), s));
             }
             let why = Reasons::search(found.query.clone(), &found.hits, found.reports.len() > 2, false);
-            let (list, data) = self.page(&new, view, &why).await?;
+            let (list, data) = self.page(&new, view.from, &mut p, &why).await?;
             s.push_str(&list);
-            Ok(Answer { json: json!({ "search": found, "new": data }), text: s })
+            Ok(with(&p, json!({ "search": found, "new": data }), s))
         }
 
         async fn chain(&self, a: ChainArgs) -> Result<Answer> {
+            let direction = [(a.both, "both"), (a.back, "back"), (a.forward, "forward")].into_iter().find(|d| d.0).map(|d| d.1.to_owned());
+            let options = [("links", &a.links), ("direction", &direction), ("rounds", &a.rounds), ("follow", &a.follow), ("keep", &a.keep)];
+            let typed = typed(options.into_iter().chain(a.view.options()))?;
             let into = self.project_id(&a.to).await?;
+            let mut p = self.joined(typed, &self.projects(into, &a.papers).await).await?;
             let library::Start { sets, names, .. } = self.lib.start(&a.papers, into).await?;
             if sets.iter().all(Vec::is_empty) {
                 return Err(Error::input("Name at least one paper, for example by its number in the last list."));
             }
-            let sources = match &a.services {
-                Some(s) => services(s, &Net::LINKING)?,
-                None => Chain::default().sources,
-            };
+            let own = p.values.chain();
             let ask = Chain {
                 typed: a.papers.join(" "),
                 sets,
                 names,
-                want: Want { references: !a.forward, citing: !a.back },
-                sources,
-                rounds: a.rounds,
                 most: a.most,
-                limit: a.keep.max((a.view.from + a.view.show).saturating_sub(1)),
+                limit: length(&mut p, a.view.from),
                 filter: a.only.clone(),
-                days: if a.fresh { 0 } else { Chain::default().days },
+                days: if a.fresh { 0 } else { own.days },
                 into,
-                ..Default::default()
+                ..own
             };
             let own: BTreeSet<i32> = ask.sets.iter().flatten().copied().collect();
             let r = self.lib.chain(&ask).await?;
-            let mut s = written(&words::chained(&r, own.len(), &a.only));
+            let (asked, further) = (if r.coverage.is_empty() { "" } else { "links" }, if ask.rounds > 1 { "follow" } else { "" });
+            let mut p = p.only(&["always", asked, "direction", "rounds", further, "keep", "show", "abstracts"]);
+            let mut s = written(&words::chained(&r, own.len(), &words::narrowed(&ask)));
             if !r.list.is_empty() {
                 put!(s, "\nThe {} most promising, chain {}:\n", number(r.list.len()), r.run.id);
             }
             let ids: Vec<i32> = r.list.iter().map(|l| l.id).collect();
-            let (list, data) = self.page(&ids, &a.view, &Reasons::chain(&r.list, &ask)).await?;
+            let (list, data) = self.page(&ids, a.view.from, &mut p, &Reasons::chain(&r.list, &ask)).await?;
             s.push_str(&list);
-            Ok(Answer { json: json!({ "chain": r, "papers": data }), text: s })
+            Ok(with(&p, json!({ "chain": r, "papers": data }), s))
         }
 
-        async fn related(&self, words: &[String], to: Option<String>, view: &View) -> Result<Answer> {
+        async fn related(&self, words: &[String], keep: &Option<String>, to: Option<String>, view: &View) -> Result<Answer> {
+            let typed = typed([("keep", keep)].into_iter().chain(view.options()))?;
             let into = self.project_id(&to).await?;
+            let mut p = self.joined(typed, &self.projects(into, words).await).await?.only(&["keep", "show", "abstracts"]);
             let of = self.pick(words, into).await?;
-            let most = if view.show == 0 { 1_000 } else { view.from + view.show.max(50) - 1 };
-            let r = self.lib.related(&of, most, &words.join(" "), into).await?;
+            let r = self.lib.related(&of, length(&mut p, view.from), &words.join(" "), into).await?;
             let mut s = String::new();
             notes(&mut s, &r.notes);
-            put!(s, "{} related to {}, list {}:\n", papers(r.list.len()), papers(of.len()), r.run.id);
+            let found = match r.list.len() {
+                n if n < r.run.found.max(0) as usize => format!("The {} closest of {}", number(n), papers(r.run.found)),
+                n => papers(n),
+            };
+            put!(s, "{found} related to {}, list {}:\n", papers(of.len()), r.run.id);
             let ids: Vec<i32> = r.list.iter().map(|l| l.id).collect();
-            let (list, data) = self.page(&ids, view, &Reasons::related(&r.list, of.len())).await?;
+            let (list, data) = self.page(&ids, view.from, &mut p, &Reasons::related(&r.list, of.len())).await?;
             s.push_str(&list);
-            Ok(Answer { json: json!({ "related": r, "papers": data }), text: s })
+            Ok(with(&p, json!({ "related": r, "papers": data }), s))
         }
 
         async fn list(&self, words: &[String], view: &View) -> Result<Answer> {
+            let mut p = self.joined(typed(view.options())?, &self.lib.projects_in(words).await).await?.only(&["show", "abstracts"]);
             // An earlier search or chain still knows why it found each paper.
             let run = match words {
                 [one] => library::run_named(one),
@@ -29261,13 +30003,12 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             }
             let mut s = String::new();
             if self.online {
-                let mut some: Vec<i32> =
-                    ids.iter().copied().skip(view.from.max(1) - 1).take(if view.show == 0 { usize::MAX } else { view.show }).collect();
+                let mut some: Vec<i32> = ids.iter().copied().skip(view.from.max(1) - 1).take(at_once(&p.values)).collect();
                 notes(&mut s, &self.lib.complete(&mut some).await?.1);
                 ids = self.lib.db.current(&ids).await?;
             }
-            let (list, data) = self.page(&ids, view, &why).await?;
-            Ok(Answer { json: json!({ "total": ids.len(), "papers": data }), text: format!("{s}{}:\n\n{list}", papers(ids.len())) })
+            let (list, data) = self.page(&ids, view.from, &mut p, &why).await?;
+            Ok(with(&p, json!({ "total": ids.len(), "papers": data }), format!("{s}{}:\n\n{list}", papers(ids.len()))))
         }
 
         // ---- reading ----------------------------------------------------------------------------------
@@ -29515,11 +30256,17 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         }
 
         async fn project_report(&self, p: &Project, view: &View) -> Result<Answer> {
+            let mut parameters = self.joined(typed(view.options())?, &[p.id]).await?;
+            parameters.changed.retain(|n| view.options().iter().any(|o| o.0 == n));
             let flow = self.lib.db.flow(p.id).await?;
             let items = self.lib.db.items(p.id).await?;
             let mut s = format!("{}{}\n", p.name, if p.private { " (private: nothing about it is sent anywhere)" } else { "" });
             if !p.about.is_empty() {
                 put!(s, "{}", p.about);
+            }
+            let own: Vec<_> = parameters.parameters().into_iter().filter(|q| matches!(q.whose, Whose::Project(_))).collect();
+            if !own.is_empty() {
+                put!(s, "Its parameters: {}. To see all: lit profile {}", words::values(&own), p.name);
             }
             words::flow(&flow).iter().for_each(|p| s.push_str(&p.to_string()));
             flow.runs.iter().for_each(|r| put!(s, "{}", words::past(r)));
@@ -29527,11 +30274,151 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let mut data = Vec::new();
             if !ids.is_empty() {
                 s.push('\n');
-                let (list, d) = self.page(&ids, view, &Reasons::judged(&items)).await?;
+                let (list, d) = self.page(&ids, view.from, &mut parameters, &Reasons::judged(&items)).await?;
                 s.push_str(&list);
                 data = d;
+            } else {
+                parameters.changed.clear();
             }
-            Ok(Answer { json: json!({ "project": p, "flow": flow, "papers": data }), text: s })
+            Ok(with(&parameters, json!({ "project": p, "flow": flow, "papers": data }), s))
+        }
+
+        // ---- saved parameters -------------------------------------------------------------------------
+
+        /// Shows or changes what is saved for the person or for a project.
+        async fn profile(&self, words: &[String]) -> Result<Answer> {
+            let first = words.first().map(|w| w.to_lowercase()).unwrap_or_default();
+            let rest = words.get(1..).unwrap_or_default();
+            match first.as_str() {
+                "set" | "new" | "add" | "change" => return self.set_parameter(rest).await,
+                "unset" | "remove" | "delete" | "clear" | "forget" => return self.unset_parameters(rest).await,
+                "copy" => return self.copy_parameters(rest).await,
+                _ if words.iter().take(2).any(|w| w.contains('=')) => return self.set_parameter(words).await,
+                _ => {}
+            }
+            let name = if matches!(first.as_str(), "show" | "of" | "for") && !rest.is_empty() { rest } else { words }.join(" ");
+            let project = if words.is_empty() { Ok(None) } else { self.owner(&name).await };
+            let project = project.map_err(|e| match e {
+                Error::NotFound(e) => Error::NotFound(format!(
+                    "{e}\nTo save a parameter: lit profile set rounds 2\nTo search for these words: lit search profile {}",
+                    words.join(" ")
+                )),
+                e => e,
+            })?;
+            let id = project.as_ref().map(|p| p.id);
+            let (saved, now) = (self.lib.db.profile(id).await?, self.lib.profile(Profile::default(), id.as_slice()).await?);
+            let name = project.as_ref().map(|p| p.name.as_str());
+            let mut s: String = words::profile(&now, name, saved.as_ref()).iter().map(Point::to_string).collect();
+            let place = name.map(|n| format!(" for {n}")).unwrap_or_default();
+            put!(s, "To change one: lit profile set rounds 2{place}");
+            Ok(Answer { json: json!({ "profile": now, "parameters": now.parameters(), "saved": saved }), text: s })
+        }
+
+        /// Whose parameters are meant: those of a project, or of the person.
+        async fn owner(&self, name: &str) -> Result<Option<Project>> {
+            match text::fold(name.trim()).as_str() {
+                "me" | "my" | "mine" | "myself" | "my own" | "my profile" => Ok(None),
+                _ => self.lib.db.project(name).await.map(Some),
+            }
+        }
+
+        /// Splits "2 for Heart review" into the words before the project and the project. Without one the person is meant.
+        async fn and_owner(&self, words: &[String]) -> Result<(Vec<String>, Option<Project>)> {
+            let mut wrong = None;
+            for (i, _) in words.iter().enumerate().filter(|w| ["for", "in", "of", "from", "to"].contains(&w.1.to_lowercase().as_str())) {
+                match self.owner(&words[i + 1..].join(" ")).await {
+                    Ok(p) => return Ok((words[..i].to_vec(), p)),
+                    Err(e) => wrong = wrong.or(Some(e)),
+                }
+            }
+            wrong.map_or_else(|| Ok((words.to_vec(), None)), Err)
+        }
+
+        async fn set_parameter(&self, words: &[String]) -> Result<Answer> {
+            let Some((first, rest)) = words.split_first() else {
+                return Err(Error::input("Say what, for example: lit profile set services pubmed, europe pmc\nTo see all: lit profile"));
+            };
+            // "rounds=2", "rounds = 2", "rounds: 2" and "rounds to 2" all mean "rounds 2".
+            let (name, value) = first.split_once(['=', ':']).map_or((first.as_str(), None), |(n, v)| (n, Some(v.to_owned())));
+            let mut value: Vec<String> = value.into_iter().chain(rest.iter().cloned()).collect();
+            if let Some(w) = value.first_mut() {
+                *w = w.trim_start_matches(['=', ':']).to_owned();
+                if w.is_empty() || w.eq_ignore_ascii_case("to") {
+                    value.remove(0);
+                }
+            }
+            let (name, allowed, _) = library::parameter(name)?;
+            let search = allowed == Allowed::Search;
+            let (value, project) = self.and_owner(&value).await.map_err(|e| match e {
+                Error::NotFound(e) if search => {
+                    Error::NotFound(format!("{e}\nIf these words belong to the search, put the whole search in quotation marks."))
+                }
+                e => e,
+            })?;
+            let value = if search { as_typed(&value) } else { value.join(" ") };
+            if value.trim().is_empty() {
+                return Err(Error::input(format!("Say what \"{name}\" is to be: {allowed}. To take it away: lit profile unset {name}")));
+            }
+            let id = project.as_ref().map(|p| p.id);
+            let before = self.lib.set_profile(id, &[(name.to_owned(), value)]).await?;
+            let now = self.lib.profile(Profile::default(), id.as_slice()).await?.only(&[name]);
+            let mut s = format!("Saved in {}: {}.\n", owner_is(&project), words::values(&now.parameters()));
+            if let Some(always) = now.values.always.as_ref().filter(|a| search && !a.is_empty()) {
+                let q = self.lib.db.widened(always).await?;
+                s.push_str(&format!("It is joined to what is typed with AND, and read as:\n{}", q.explain()));
+            }
+            s.push_str(&undo(&before, &project));
+            Ok(Answer { json: json!({ "message": s, "profile": now }), text: s })
+        }
+
+        async fn unset_parameters(&self, words: &[String]) -> Result<Answer> {
+            let (names, project) = self.and_owner(words).await?;
+            let id = project.as_ref().map(|p| p.id);
+            let mut names: Vec<String> = names.iter().flat_map(|w| w.split(',')).map(|w| w.trim().to_owned()).collect();
+            names.retain(|n| !n.is_empty() && !n.eq_ignore_ascii_case("and"));
+            if names.is_empty() {
+                return Err(Error::input("Say which, for example: lit profile unset always\nTo take all away: lit profile unset all"));
+            }
+            if names.iter().any(|n| n.eq_ignore_ascii_case("all")) {
+                names = self.lib.db.profile(id).await?.map(|s| s.params.keys().cloned().collect()).unwrap_or_default();
+            }
+            let changes: Vec<(String, String)> = names.into_iter().map(|n| (n, String::new())).collect();
+            let before = self.lib.set_profile(id, &changes).await?;
+            if before.is_empty() {
+                let name = project.as_ref().map(|p| format!(" {}", p.name)).unwrap_or_default();
+                let text = format!("Nothing of that is set in {}. To see what is: lit profile{name}", owner_is(&project));
+                return Err(Error::input(text));
+            }
+            let gone: Vec<&str> = before.iter().map(|b| b.0.as_str()).collect();
+            let s = format!("Took {} out of {}.\n{}", gone.join(", "), owner_is(&project), undo(&before, &project));
+            let now = self.lib.profile(Profile::default(), id.as_slice()).await?;
+            Ok(Answer { json: json!({ "message": s, "profile": now }), text: s })
+        }
+
+        async fn copy_parameters(&self, words: &[String]) -> Result<Answer> {
+            let mut wrong = Error::input(
+                "Write: lit profile copy Heart review to Cardiac review\nTo copy your own: lit profile copy mine to Heart review",
+            );
+            // The name of a project can hold the word "to" itself.
+            for (i, _) in words.iter().enumerate().rev().filter(|w| ["to", "into", "for"].contains(&w.1.to_lowercase().as_str())) {
+                let (from, to) = (self.owner(&words[..i].join(" ")).await, self.owner(&words[i + 1..].join(" ")).await);
+                let (from, to) = match (from, to) {
+                    (Ok(from), Ok(to)) => (from, to),
+                    (Err(e), _) | (_, Err(e)) => {
+                        wrong = e;
+                        continue;
+                    }
+                };
+                let id = to.as_ref().map(|p| p.id);
+                let (before, note) = self.lib.copy_profile(from.map(|p| p.id), id).await?;
+                let now = self.lib.profile(Profile::default(), id.as_slice()).await?;
+                let own: Vec<_> = now.parameters().into_iter().filter(|p| p.whose == whose(&to)).collect();
+                let mut s = format!("Now saved in {}: {}.\n", owner_is(&to), words::values(&own));
+                notes(&mut s, &note.into_iter().collect::<Vec<_>>());
+                s.push_str(&undo(&before, &to));
+                return Ok(Answer { json: json!({ "message": s, "profile": now }), text: s });
+            }
+            Err(wrong)
         }
 
         async fn add(&self, words: &[String]) -> Result<Answer> {
@@ -29748,37 +30635,46 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
 
         async fn export(&self, words: &[String], format: Option<String>, out: Option<PathBuf>, abstracts: bool) -> Result<Answer> {
             let named = format.or_else(|| out.as_ref().and_then(|o| o.extension()).map(|e| e.to_string_lossy().into_owned()));
-            let format = match &named {
-                Some(f) => Format::parse(f)
-                    .ok_or_else(|| Error::input(format!("I do not know the format \"{f}\". Choose from: {}.", Format::NAMES.join(", "))))?,
-                None => Format::Ris,
-            };
+            let p = self.joined(typed([("format", &named)])?, &self.lib.projects_in(words).await).await?.only(&["format"]);
             let ids = self.pick(words, None).await?;
-            let s = self.lib.export(&ids, format, abstracts).await?;
-            let Some(file) = out else { return Ok(Answer { json: json!({ "text": s }), text: s }) };
+            let s = self.lib.export(&ids, p.values.format.unwrap_or_default(), abstracts).await?;
+            let Some(file) = out else {
+                // What is printed here is a file for another program, so this is said beside it.
+                words::saved(&p).iter().filter(|_| !self.quiet).for_each(|l| eprintln!("{l}"));
+                return Ok(Answer { json: json!({ "text": s, "profile": p }), text: s });
+            };
             if file.exists() {
                 return Err(Error::input(format!("{} is there already. Choose another name, or remove it first.", file.display())));
             }
             tokio::fs::write(&file, s).await.map_err(|e| Error::Io(format!("{} cannot be written: {e}", file.display())))?;
-            Ok(say(format!("Wrote {} to {}.\n", papers(ids.len()), file.display())))
+            let s = format!("Wrote {} to {}.\n", papers(ids.len()), file.display());
+            Ok(with(&p, json!({ "message": s }), s))
         }
 
-        async fn history(&self, run: Option<i32>, project: Option<String>, show: i64) -> Result<Answer> {
+        async fn history(&self, run: Option<i32>, project: Option<String>, show: Option<String>) -> Result<Answer> {
             if let Some(n) = run {
                 let r = self.lib.db.run(n).await?;
                 let mut s: String = words::run(&r).iter().map(Point::to_string).collect();
                 put!(s, "List its papers with: lit list run:{n}");
                 return Ok(Answer { json: json!(r), text: s });
             }
-            let runs = self.lib.db.runs(self.project_id(&project).await?, show.max(1)).await?;
+            let project = self.project_id(&project).await?;
+            let p = self.joined(typed([("show", &show)])?, project.as_slice()).await?.only(&["show"]);
+            let most = at_once(&p.values);
+            let mut runs = self.lib.db.runs(project, i64::try_from(most.saturating_add(1)).unwrap_or(i64::MAX)).await?;
+            let more = runs.len() > most;
+            runs.truncate(most);
             let mut s: String = runs
                 .iter()
-                .map(|r| format!("{}. {} {}: {} ({})\n", r.id, when(&r.at), run_name(r.kind), r.typed, papers(r.found)))
+                .map(|r| format!("{}. {} {}: {} ({})\n", r.id, when(&r.at), run_name(r.kind), words::asked(r), papers(r.found)))
                 .collect();
             if runs.is_empty() {
                 s.push_str("There is nothing yet.\n");
             }
-            Ok(Answer { json: json!(runs), text: s })
+            if more {
+                put!(s, "Shown: the newest {}. For all: lit history --show all", number(most));
+            }
+            Ok(with(&p, json!({ "runs": runs }), s))
         }
 
         async fn sent(&self, show: i64) -> Result<Answer> {
@@ -29855,6 +30751,34 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 text: s,
             })
         }
+    }
+
+    fn whose(project: &Option<Project>) -> Whose {
+        project.as_ref().map_or(Whose::Person, |p| Whose::Project(p.name.clone()))
+    }
+
+    fn owner_is(project: &Option<Project>) -> String {
+        words::whose(&whose(project))
+    }
+
+    /// The commands that bring back what was saved before.
+    fn undo(before: &[(String, String)], project: &Option<Project>) -> String {
+        let place = project.as_ref().map(|p| format!(" for {}", p.name)).unwrap_or_default();
+        // What another version of the program has saved cannot be set again with this one.
+        let known = before.iter().filter(|b| Profile::default().set(&b.0, &b.1).is_ok());
+        let (new, old): (Vec<_>, Vec<_>) = known.partition(|b| b.1.is_empty());
+        let new: Vec<&str> = new.iter().map(|b| b.0.as_str()).collect();
+        let mut all: Vec<String> = if new.is_empty() { Vec::new() } else { vec![format!("lit profile unset {}{place}", new.join(" "))] };
+        for (name, value) in old {
+            // The shell takes signs and spaces for its own, unless they stand between quotation marks.
+            let value = match value {
+                v if v.chars().all(char::is_alphanumeric) => v.clone(),
+                v if v.contains('"') => format!("'{}'", v.replace('\'', "'\\''")),
+                v => format!("\"{v}\""),
+            };
+            all.push(format!("lit profile set {name} {value}{place}"));
+        }
+        if all.is_empty() { String::new() } else { format!("To undo: {}\n", all.join("\n    and: ")) }
     }
 
     fn are_left(n: usize) -> String {
