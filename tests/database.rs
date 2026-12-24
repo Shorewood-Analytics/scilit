@@ -27,6 +27,22 @@ fn a_new_database_is_prepared_once_even_when_several_programs_start() {
         assert!(!Db::create(&s.url).await.unwrap(), "it is there already");
         let e = Db::connect(&s.url.replace("lit_test_", "nowhere_"), "anna", 1).await.unwrap_err();
         assert!(matches!(e, Error::Database(_)) && e.to_string().contains("does not exist"), "{e}");
+        // Programs that saw nothing there and had to wait for their turn see what was made meanwhile.
+        let (client, connection) = tokio_postgres::connect(&s.url, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client.batch_execute("SELECT pg_advisory_lock(7117001)").await.unwrap();
+        client.batch_execute("ALTER SCHEMA lit RENAME TO aside").await.unwrap();
+        let back = async {
+            let waiting = "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+                           WHERE d.datname = current_database() AND l.locktype = 'advisory' AND NOT l.granted";
+            while client.query_one(waiting, &[]).await.unwrap().get::<_, i64>(0) < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            client.batch_execute("ALTER SCHEMA aside RENAME TO lit").await.unwrap();
+            client.batch_execute("SELECT pg_advisory_unlock(7117001)").await.unwrap();
+        };
+        let (late, ()) = futures::future::join(futures::future::join_all((0..3).map(|_| s.db("ben"))), back).await;
+        assert_eq!(late[2].stats().await.unwrap().papers, 0);
     });
 }
 

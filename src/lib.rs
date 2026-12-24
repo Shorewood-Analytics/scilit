@@ -15707,7 +15707,9 @@ CREATE VIEW lit.paper AS
                 return Err(Error::Database(format!("PostgreSQL {} is too old; version 14 or newer is needed.", have / 10_000)));
             }
             async fn step(c: &(impl tokio_postgres::GenericClient + Sync)) -> Result<usize> {
-                let there: bool = c.query_one("SELECT to_regclass('lit.meta') IS NOT NULL", &[]).await.map_err(fail)?.get(0);
+                // Not `to_regclass`: a connection that had to wait can still remember that there was nothing.
+                let sql = "SELECT EXISTS (SELECT FROM pg_tables WHERE schemaname = 'lit' AND tablename = 'meta')";
+                let there: bool = c.query_one(sql, &[]).await.map_err(fail)?.get(0);
                 if !there {
                     return Ok(0);
                 }
