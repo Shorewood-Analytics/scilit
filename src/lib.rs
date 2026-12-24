@@ -2695,11 +2695,11 @@ pub mod model {
             Source::Import,
             Source::RetractionWatch,
         ];
-        /// One bit per source, for storing a set of them in a small integer.
-        pub fn bit(self) -> i16 {
+        /// One bit per source, for storing a set of them in one number.
+        pub fn bit(self) -> i32 {
             1 << (self as u8)
         }
-        pub fn from_bits(bits: i16) -> Vec<Source> {
+        pub fn from_bits(bits: i32) -> Vec<Source> {
             Source::ALL.into_iter().filter(|s| bits & s.bit() != 0).collect()
         }
         pub fn name(self) -> &'static str {
@@ -10768,15 +10768,13 @@ pub mod net {
         Unpaywall,
         RetractionWatch,
         GeneNames,
-        /// Any other address, such as a free copy on a publisher's site.
+        /// Any other address, such as a free copy on a publisher's site. It stays the last one: the gates are counted by it.
         Web,
     }
 
     /// How to treat a service. The numbers follow what each one publishes, or what it tolerated when measured.
     struct Manners {
         name: &'static str,
-        /// Services with the same number share one gate.
-        gate: usize,
         /// Milliseconds between two requests, without a key and with one.
         pause: [u64; 2],
         /// Requests at the same time.
@@ -10787,31 +10785,33 @@ pub mod net {
         tries: u32,
     }
 
-    const GATES: usize = 16;
-
     impl Service {
         fn manners(self) -> Manners {
-            let (name, gate, pause, lanes, patience, tries) = match self {
+            let (name, pause, lanes, patience, tries) = match self {
                 // Three requests a second for one address, ten with a key, counted over all of NCBI's services.
-                Service::PubMed => ("PubMed", 0, [350, 110], 3, 90, 6),
-                Service::PmcIds => ("PubMed Central", 0, [350, 110], 3, 60, 4),
-                Service::ICite => ("NIH iCite", 1, [700, 700], 2, 60, 5),
-                Service::NlmFiles => ("National Library of Medicine", 2, [100, 100], 4, 120, 5),
-                Service::EuropePmc => ("Europe PMC", 3, [140, 140], 4, 90, 4),
-                Service::PmcFiles => ("PubMed Central", 4, [40, 40], 6, 120, 5),
-                Service::OpenAlex => ("OpenAlex", 5, [125, 50], 6, 60, 5),
-                Service::Crossref => ("Crossref", 6, [1000, 350], 1, 60, 6),
-                Service::DataCite => ("DataCite", 7, [600, 600], 2, 30, 4),
-                Service::Doi => ("doi.org", 8, [250, 250], 2, 30, 4),
-                Service::OpenCitations => ("OpenCitations", 9, [500, 500], 2, 120, 3),
-                Service::SemanticScholar => ("Semantic Scholar", 10, [3000, 1100], 1, 60, 5),
-                Service::Trials => ("ClinicalTrials.gov", 11, [1000, 1000], 1, 60, 4),
-                Service::Unpaywall => ("Unpaywall", 12, [150, 150], 2, 30, 4),
-                Service::RetractionWatch => ("Retraction Watch", 13, [500, 500], 1, 120, 4),
-                Service::GeneNames => ("HGNC", 14, [500, 500], 1, 120, 4),
-                Service::Web => ("The website", 15, [1000, 1000], 2, 120, 2),
+                Service::PubMed => ("PubMed", [350, 110], 3, 90, 6),
+                Service::PmcIds => ("PubMed Central", [350, 110], 3, 60, 4),
+                Service::ICite => ("NIH iCite", [700, 700], 2, 60, 5),
+                Service::NlmFiles => ("National Library of Medicine", [100, 100], 4, 120, 5),
+                Service::EuropePmc => ("Europe PMC", [140, 140], 4, 90, 4),
+                Service::PmcFiles => ("PubMed Central", [40, 40], 6, 120, 5),
+                Service::OpenAlex => ("OpenAlex", [125, 50], 6, 60, 5),
+                Service::Crossref => ("Crossref", [1000, 350], 1, 60, 6),
+                Service::DataCite => ("DataCite", [600, 600], 2, 30, 4),
+                Service::Doi => ("doi.org", [250, 250], 2, 30, 4),
+                Service::OpenCitations => ("OpenCitations", [500, 500], 2, 120, 3),
+                Service::SemanticScholar => ("Semantic Scholar", [3000, 1100], 1, 60, 5),
+                Service::Trials => ("ClinicalTrials.gov", [1000, 1000], 1, 60, 4),
+                Service::Unpaywall => ("Unpaywall", [150, 150], 2, 30, 4),
+                Service::RetractionWatch => ("Retraction Watch", [500, 500], 1, 120, 4),
+                Service::GeneNames => ("HGNC", [500, 500], 1, 120, 4),
+                Service::Web => ("The website", [1000, 1000], 2, 120, 2),
             };
-            Manners { name, gate, pause, lanes, patience, tries }
+            Manners { name, pause, lanes, patience, tries }
+        }
+        /// The queue it stands in. What counts for a host is all that this computer asks of it.
+        fn gate(self) -> usize {
+            (if self == Service::PmcIds { Service::PubMed } else { self }) as usize
         }
         pub fn name(self) -> &'static str {
             self.manners().name
@@ -10883,6 +10883,27 @@ pub mod net {
 
     // ---- settings and the log -------------------------------------------------------------------------
 
+    /// A key of the person's own, for a service that gives more to people it knows.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Key {
+        Ncbi,
+        OpenAlex,
+        SemanticScholar,
+    }
+
+    impl Key {
+        pub const ALL: [Key; 3] = [Key::Ncbi, Key::OpenAlex, Key::SemanticScholar];
+        /// Its name in the settings, and what it is good for.
+        pub fn setting(self) -> (&'static str, &'static str) {
+            match self {
+                Key::Ncbi => ("ncbi_key", "free key from NCBI: ten requests a second to PubMed in place of three"),
+                Key::OpenAlex => ("openalex_key", "free key from OpenAlex: ten times its daily allowance"),
+                Key::SemanticScholar => ("semantic_scholar_key", "key from Semantic Scholar"),
+            }
+        }
+    }
+
     /// What the person has set. Everything is empty to begin with, and all of it works without.
     #[derive(Clone, Default)]
     pub struct Settings {
@@ -10890,9 +10911,7 @@ pub mod net {
         pub offline: bool,
         /// An email address for services that ask for one. Sent to NCBI, Crossref and Unpaywall, and only when set.
         pub contact: Option<String>,
-        pub ncbi_key: Option<String>,
-        pub openalex_key: Option<String>,
-        pub semantic_scholar_key: Option<String>,
+        pub keys: BTreeMap<Key, String>,
         /// Most to spend on OpenAlex while the program runs, in dollars. Without a key its daily allowance is free.
         pub budget: Option<f64>,
         /// Where tests send every request.
@@ -10903,13 +10922,10 @@ pub mod net {
     impl fmt::Debug for Settings {
         /// Never prints a key or an address.
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            let set = |v: &Option<String>| if v.is_some() { "set" } else { "not set" };
             f.debug_struct("Settings")
                 .field("offline", &self.offline)
-                .field("contact", &set(&self.contact))
-                .field("ncbi_key", &set(&self.ncbi_key))
-                .field("openalex_key", &set(&self.openalex_key))
-                .field("semantic_scholar_key", &set(&self.semantic_scholar_key))
+                .field("contact", &if self.contact.is_some() { "set" } else { "not set" })
+                .field("keys", &self.keys.keys())
                 .field("budget", &self.budget)
                 .finish()
         }
@@ -10918,18 +10934,21 @@ pub mod net {
     impl Settings {
         /// Takes out the keys and the email address, in case a service repeats them in its answer.
         fn hide(&self, mut s: String) -> String {
-            for secret in [&self.contact, &self.ncbi_key, &self.openalex_key, &self.semantic_scholar_key].into_iter().flatten() {
+            for secret in self.contact.iter().chain(self.keys.values()) {
                 if !secret.is_empty() {
                     s = s.replace(secret.as_str(), "[yours]");
                 }
             }
             s
         }
+        pub fn key(&self, k: Key) -> Option<&String> {
+            self.keys.get(&k)
+        }
         fn keyed(&self, s: Service) -> bool {
             match s {
-                Service::PubMed | Service::PmcIds => self.ncbi_key.is_some(),
-                Service::OpenAlex => self.openalex_key.is_some(),
-                Service::SemanticScholar => self.semantic_scholar_key.is_some(),
+                Service::PubMed | Service::PmcIds => self.key(Key::Ncbi).is_some(),
+                Service::OpenAlex => self.key(Key::OpenAlex).is_some(),
+                Service::SemanticScholar => self.key(Key::SemanticScholar).is_some(),
                 // Crossref is faster for people who leave an address.
                 Service::Crossref => self.contact.is_some(),
                 _ => false,
@@ -11210,13 +11229,13 @@ pub mod net {
                     }
                 }));
             let http = http.build().map_err(|e| Error::Io(format!("Cannot prepare network access: {}", reasons(&e))))?;
-            let lanes = |g: usize| ALL.iter().map(|s| s.manners()).filter(|m| m.gate == g).map(|m| m.lanes).max().unwrap_or(1);
+            let lanes = |g: usize| ALL.iter().filter(|s| s.gate() == g).map(|s| s.manners().lanes).max().unwrap_or(1);
             let gate = |g: usize| Gate { next: Mutex::new(0), lanes: (0..lanes(g)).map(|_| Lane::new(())).collect() };
             let offline = settings.offline;
             let inner = Inner {
                 http,
                 settings,
-                gates: (0..GATES).map(gate).collect(),
+                gates: (0..=Service::Web as usize).map(gate).collect(),
                 log: Mutex::default(),
                 spent: Mutex::new(0.0),
                 held: Mutex::default(),
@@ -11285,7 +11304,7 @@ pub mod net {
             if self.offline {
                 return Err(Error::Offline(m.name.into()));
             }
-            let gate = &self.inner.gates[m.gate];
+            let gate = &self.inner.gates[ask.service.gate()];
             let _lane = gate.enter().await;
             let pause = ask.pause.unwrap_or(m.pause[usize::from(self.inner.settings.keyed(ask.service))]);
             let uneven = |ms: u64| Duration::from_millis(ms + now_ms() % (250 + ms / 4));
@@ -11298,7 +11317,7 @@ pub mod net {
                     Ok(r) if (200..300).contains(&r.status) || ask.fine.contains(&r.status) => return Ok(r),
                     Ok(r) => {
                         let asked = r.header("retry-after").and_then(|s| s.trim().parse::<u64>().ok()).map(|s| s.saturating_mul(1_000));
-                        let mut e = refusal(&m, &r, asked);
+                        let mut e = refusal(ask.service, &r, asked);
                         if let Error::Remote { message, .. } = &mut e {
                             *message = self.inner.settings.hide(std::mem::take(message));
                         }
@@ -11347,7 +11366,7 @@ pub mod net {
             let mut form = ask.form.clone();
             let mut shown = ask.shown();
             let mut key = None;
-            let mut also = |name: &'static str, value: &Option<String>, what: &str| {
+            let mut also = |name: &'static str, value: Option<&String>, what: &str| {
                 if let Some(v) = value {
                     form.as_mut().unwrap_or(&mut query).push((name, v.clone()));
                     shown.push_str(what);
@@ -11355,13 +11374,13 @@ pub mod net {
             };
             match ask.service {
                 Service::PubMed | Service::PmcIds => {
-                    also("api_key", if ask.service == Service::PubMed { &set.ncbi_key } else { &None }, " [with your key]");
-                    also("email", &set.contact, " [with your email address]");
+                    also("api_key", set.key(Key::Ncbi).filter(|_| ask.service == Service::PubMed), " [with your key]");
+                    also("email", set.contact.as_ref(), " [with your email address]");
                 }
-                Service::Crossref => also("mailto", &set.contact, " [with your email address]"),
-                Service::Unpaywall => also("email", &set.contact, " [with your email address]"),
-                Service::OpenAlex => key = set.openalex_key.as_ref().map(|k| ("authorization", format!("Bearer {k}"))),
-                Service::SemanticScholar => key = set.semantic_scholar_key.as_ref().map(|k| ("x-api-key", k.clone())),
+                Service::Crossref => also("mailto", set.contact.as_ref(), " [with your email address]"),
+                Service::Unpaywall => also("email", set.contact.as_ref(), " [with your email address]"),
+                Service::OpenAlex => key = set.key(Key::OpenAlex).map(|k| ("authorization", format!("Bearer {k}"))),
+                Service::SemanticScholar => key = set.key(Key::SemanticScholar).map(|k| ("x-api-key", k.clone())),
                 _ => {}
             }
             let list = |v: &[(&str, String)]| v.iter().map(|(k, v)| format!("{k}={}", encode_query(v))).collect::<Vec<_>>().join("&");
@@ -11486,7 +11505,7 @@ pub mod net {
     }
 
     /// Turns a refusal into words. What NCBI says with status 429 repeats the key or address, so it is not shown.
-    fn refusal(m: &Manners, r: &Reply, asked: Option<u64>) -> Error {
+    fn refusal(service: Service, r: &Reply, asked: Option<u64>) -> Error {
         let said = serde_json::from_slice::<Value>(&r.body).ok().and_then(|v| {
             let v = ["/message", "/error", "/errMsg", "/errors/0/title", "/message/0/message"]
                 .iter()
@@ -11502,13 +11521,13 @@ pub mod net {
                 Some(ms) if ms > LONGEST_WAIT => format!("its limit is used up. It can be asked again in {} minutes.", ms.div_ceil(60_000)),
                 _ => "it is busy and asks to wait. Please try again in a minute.".to_owned(),
             },
-            401 | 403 if m.gate == 15 => format!("it does not give this to a program ({}).", r.status),
+            401 | 403 if service == Service::Web => format!("it does not give this to a program ({}).", r.status),
             401 | 403 => format!("it refused the request ({}). {said}", r.status),
             404 => "it does not have this.".to_owned(),
             s if s >= 500 => format!("it has a fault at the moment ({s}). {said}"),
             s => format!("it did not accept the request ({s}). {said}"),
         };
-        Error::Remote { service: m.name, status: Some(r.status), message: message.trim_end().to_owned() }
+        Error::Remote { service: service.name(), status: Some(r.status), message: message.trim_end().to_owned() }
     }
 
     // ---- reading JSON that may lack anything ----------------------------------------------------------
@@ -12468,7 +12487,7 @@ pub mod net {
 
     impl Net {
         async fn openalex(&self, mut ask: Ask) -> Result<Reply> {
-            let limit = self.inner.settings.budget.unwrap_or(if self.inner.settings.openalex_key.is_some() { 1.0 } else { 0.10 });
+            let limit = self.inner.settings.budget.unwrap_or(if self.inner.settings.key(Key::OpenAlex).is_some() { 1.0 } else { 0.10 });
             if self.spent() >= limit {
                 return Err(Error::Budget { service: "OpenAlex", limit });
             }
@@ -12641,7 +12660,7 @@ pub mod net {
                 forward.extend(w.ids.openalex.filter(|_| want.citing).map(|n| (*of, n, w.cited_by.unwrap_or(0))));
             }
             let waiting: Vec<i32> = forward.iter().map(|f| f.0).collect();
-            let pages = if self.inner.settings.openalex_key.is_some() { 1_000 } else { 100 };
+            let pages = if self.inner.settings.key(Key::OpenAlex).is_some() { 1_000 } else { 100 };
             let most = if most == 0 { fair_share(&forward.iter().map(|f| f.2 as usize).collect::<Vec<_>>(), pages) } else { most };
             let ask = |of: i32, n: u64| async move {
                 // Both words are needed: without them, retracted papers and some books would be missing in silence.
@@ -14059,7 +14078,7 @@ pub mod chain {
         /// Followed papers that cite it.
         pub cited_by: Vec<i32>,
         /// Services that report these links, as [`crate::model::Source::bit`].
-        pub sources: i16,
+        pub sources: i32,
         /// How much its words and headings are like those of the person's papers, from 0 to 1. Only looked at for the
         /// most promising papers, and only when their record is at hand.
         pub likeness: Option<f64>,
@@ -15244,7 +15263,7 @@ CREATE TABLE lit.work (
     published  date,                -- first day it can mean
     version    int4 NOT NULL,       -- how new the PubMed record is; 0 when it is not from PubMed
     kind       int2 NOT NULL,
-    sources    int2 NOT NULL,       -- one bit per service that supplied part of the record
+    sources    int4 NOT NULL,       -- one bit per service that supplied part of the record
     rev        xid8 NOT NULL DEFAULT pg_current_xact_id(),  -- last change, for keeping the search index up to date
     title_hash int8,
     openalex   int8,
@@ -15278,7 +15297,7 @@ CREATE TABLE lit.gone (id int4 PRIMARY KEY, rev xid8 NOT NULL DEFAULT pg_current
 CREATE TABLE lit.cites (
     work_id int4 PRIMARY KEY,
     cited   int4[] NOT NULL,
-    sources int2[] NOT NULL,
+    sources int4[] NOT NULL,
     CHECK (cardinality(cited) = cardinality(sources))
 );
 CREATE INDEX cites_back ON lit.cites USING gin (cited);
@@ -15294,7 +15313,7 @@ CREATE TABLE lit.asked (
     PRIMARY KEY (work_id, source, citing)
 );
 
-CREATE FUNCTION lit.join_links(old_c int4[], old_s int2[], new_c int4[], new_s int2[], fresh int2, OUT c int4[], OUT s int2[])
+CREATE FUNCTION lit.join_links(old_c int4[], old_s int4[], new_c int4[], new_s int4[], fresh int4, OUT c int4[], OUT s int4[])
 LANGUAGE sql IMMUTABLE AS $$
     -- "fresh" holds the bits of services whose old entries are replaced as a whole
     SELECT coalesce(array_agg(x ORDER BY x), '{}'), coalesce(array_agg(b ORDER BY x), '{}') FROM (
@@ -15353,7 +15372,7 @@ CREATE TABLE lit.route (
     run_id  int4 NOT NULL REFERENCES lit.run ON DELETE CASCADE,
     work_id int4 NOT NULL,
     place   int4 NOT NULL,
-    sources int2 NOT NULL,
+    sources int4 NOT NULL,
     via     int4[] NOT NULL DEFAULT '{}',
     PRIMARY KEY (run_id, work_id)
 );
@@ -15480,10 +15499,10 @@ BEGIN
     UPDATE lit.listed l SET cited = new WHERE l.cited = old;
     INSERT INTO lit.cites AS k (work_id, cited, sources) SELECT new, o.cited, o.sources FROM lit.cites o WHERE o.work_id = old
         ON CONFLICT (work_id) DO UPDATE SET (cited, sources) =
-            (SELECT j.c, j.s FROM lit.join_links(k.cited, k.sources, excluded.cited, excluded.sources, 0::int2) j);
+            (SELECT j.c, j.s FROM lit.join_links(k.cited, k.sources, excluded.cited, excluded.sources, 0) j);
     DELETE FROM lit.cites k WHERE k.work_id = old;
     UPDATE lit.cites k SET (cited, sources) =
-            (SELECT j.c, j.s FROM lit.join_links('{}', '{}', array_replace(k.cited, old, new), k.sources, 0::int2) j)
+            (SELECT j.c, j.s FROM lit.join_links('{}', '{}', array_replace(k.cited, old, new), k.sources, 0) j)
         WHERE k.cited @> ARRAY[old];
     UPDATE lit.work w SET flags = w.flags | 256, rev = pg_current_xact_id()
         WHERE w.id = new AND EXISTS (SELECT FROM lit.document d WHERE d.work_id = new);
@@ -15785,7 +15804,7 @@ CREATE VIEW lit.paper AS
         published: Option<i32>,
         version: i32,
         kind: i16,
-        sources: i16,
+        sources: i32,
         title_hash: Option<i64>,
         openalex: Option<i64>,
         pmcid: Option<i32>,
@@ -15909,7 +15928,7 @@ CREATE VIEW lit.paper AS
             self.i32(l.flags);
             self.i32(l.published);
             self.i16(l.kind);
-            self.i16(l.sources);
+            self.i32(l.sources);
             self.i64(l.title_hash);
             self.i32(l.pmcid);
             self.text(l.doi.as_deref());
@@ -16163,7 +16182,7 @@ CREATE VIEW lit.paper AS
             "INSERT INTO lit.work AS w ({COLUMNS})
              SELECT id, flags, cited_by, cited_from, date '2000-01-01' + published, version, kind, sources, title_hash, openalex, pmcid,
                     doi, trial, title, journal, authors, body::json
-             FROM unnest($1::int4[], $2::int4[], $3::int4[], $4::int2[], $5::int4[], $6::int4[], $7::int2[], $8::int2[], $9::int8[],
+             FROM unnest($1::int4[], $2::int4[], $3::int4[], $4::int2[], $5::int4[], $6::int4[], $7::int2[], $8::int4[], $9::int8[],
                          $10::int8[], $11::int4[], $12::text[], $13::text[], $14::text[], $15::text[], $16::text[], $17::text[])
                   AS u ({COLUMNS})
              ORDER BY id
@@ -16507,11 +16526,11 @@ CREATE VIEW lit.paper AS
             n.kept += complete(&t, v, again).await?;
             t.execute(
                 "INSERT INTO lit.cites AS k (work_id, cited, sources)
-                 SELECT s.id, s.cited, array_fill(1::int2, ARRAY[cardinality(s.cited)]) FROM stage s
+                 SELECT s.id, s.cited, array_fill(1, ARRAY[cardinality(s.cited)]) FROM stage s
                  WHERE s.id IN (SELECT id FROM kept) AND (s.cited <> '{}' OR (SELECT true FROM lit.cites c WHERE c.work_id = s.id LIMIT 1))
                  ORDER BY s.id
                  ON CONFLICT (work_id) DO UPDATE SET (cited, sources) =
-                     (SELECT j.c, j.s FROM lit.join_links(k.cited, k.sources, excluded.cited, excluded.sources, 1::int2) j)",
+                     (SELECT j.c, j.s FROM lit.join_links(k.cited, k.sources, excluded.cited, excluded.sources, 1) j)",
                 &[],
             )
             .await
@@ -16610,7 +16629,7 @@ CREATE VIEW lit.paper AS
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
     pub struct Link {
         pub id: i32,
-        pub sources: i16,
+        pub sources: i32,
     }
 
     /// What a service answered when it was asked for the links of a paper.
@@ -16644,12 +16663,12 @@ CREATE VIEW lit.paper AS
         t.execute(
             "INSERT INTO lit.cites AS k (work_id, cited, sources)
              SELECT a, coalesce(array_agg(DISTINCT b ORDER BY b) FILTER (WHERE b IS NOT NULL), '{}'),
-                 array_fill($3::int2, ARRAY[(count(DISTINCT b))::int4])
+                 array_fill($3::int4, ARRAY[(count(DISTINCT b))::int4])
              FROM (SELECT a, b FROM unnest($1::int4[], $2::int4[]) AS u (a, b)
                    UNION ALL SELECT i, NULL FROM unnest($4::int4[]) i WHERE EXISTS (SELECT FROM lit.cites c WHERE c.work_id = i)) u
              GROUP BY a ORDER BY a
              ON CONFLICT (work_id) DO UPDATE SET (cited, sources) = (SELECT j.c, j.s FROM
-                 lit.join_links(k.cited, k.sources, excluded.cited, excluded.sources, CASE WHEN $5 THEN $3 ELSE 0::int2 END) j)",
+                 lit.join_links(k.cited, k.sources, excluded.cited, excluded.sources, CASE WHEN $5 THEN $3 ELSE 0 END) j)",
             &[&from, &to, &bit, &ids, &fresh],
         )
         .await
@@ -16683,7 +16702,7 @@ CREATE VIEW lit.paper AS
             let link = |(id, sources)| Link { id, sources };
             Ok(rows
                 .iter()
-                .map(|r| (r.get(0), r.get::<_, Vec<i32>>(1).into_iter().zip(r.get::<_, Vec<i16>>(2)).map(link).collect()))
+                .map(|r| (r.get(0), r.get::<_, Vec<i32>>(1).into_iter().zip(r.get::<_, Vec<i32>>(2)).map(link).collect()))
                 .collect())
         }
 
@@ -16697,7 +16716,7 @@ CREATE VIEW lit.paper AS
                 let mine: HashSet<i32> = some.iter().copied().filter(|i| set.contains(i)).collect();
                 for r in self.rows(sql, &[&some]).await? {
                     let by: i32 = r.get(0);
-                    for (id, sources) in r.get::<_, Vec<i32>>(1).into_iter().zip(r.get::<_, Vec<i16>>(2)) {
+                    for (id, sources) in r.get::<_, Vec<i32>>(1).into_iter().zip(r.get::<_, Vec<i32>>(2)) {
                         if mine.contains(&id) {
                             out.entry(id).or_default().push(Link { id: by, sources });
                         }
@@ -17115,7 +17134,7 @@ CREATE VIEW lit.paper AS
     pub struct Hit {
         pub id: i32,
         /// Services that delivered it, as [`Source::bit`].
-        pub sources: i16,
+        pub sources: i32,
         /// Papers through which a chain reached it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub via: Vec<i32>,
@@ -17193,7 +17212,7 @@ CREATE VIEW lit.paper AS
                 c.i32(run.id);
                 c.i32(h.id);
                 c.i32(place);
-                c.i16(h.sources);
+                c.i32(h.sources);
                 c.list(INT4, h.via.iter().map(|v| v.to_be_bytes()));
             })
             .await?;
@@ -24065,7 +24084,7 @@ pub mod library {
     use crate::ids::{FIRST_LOCAL_ID, Id, Ids};
     use crate::index::Index;
     use crate::model::{Date, NoticeKind, Paper, Reference, Source, Work};
-    use crate::net::{Links, Looked, Net, Other, PubMedFile, Want};
+    use crate::net::{Key, Links, Looked, Net, Other, PubMedFile, Want};
     use crate::query::{self, Doc, Looser, Order, Query};
     use crate::refs::{self, Certainty, Choice, Sameness};
     use crate::words::{Reasons, papers, papers_are};
@@ -24103,18 +24122,20 @@ pub mod library {
         }
     }
 
-    /// What can stand in the settings file, with what it means.
-    pub const SETTINGS: [(&str, &str); 9] = [
+    /// What can stand in the settings file, with what it means. The keys come after these.
+    const SETTINGS: [(&str, &str); 6] = [
         ("database", "address of the PostgreSQL database, such as postgresql://name:password@localhost/lit"),
         ("name", "the name under which your searches, notes and judgements are kept"),
         ("folder", "folder for the search index"),
         ("offline", "yes: nothing is ever sent unless you add --online"),
         ("email", "sent only to NCBI, Crossref and Unpaywall, which ask for it; leave it out if you like"),
-        ("ncbi_key", "free key from NCBI: ten requests a second to PubMed in place of three"),
-        ("openalex_key", "free key from OpenAlex: ten times its daily allowance"),
-        ("semantic_scholar_key", "key from Semantic Scholar"),
         ("budget", "most to spend on OpenAlex in one run, in dollars"),
     ];
+
+    /// Every setting with what it means.
+    pub fn settings() -> impl Iterator<Item = (&'static str, &'static str)> {
+        SETTINGS.into_iter().chain(Key::ALL.map(Key::setting))
+    }
 
     /// A folder of the person: `name` is the variable that can point elsewhere, `usual` its place under the home folder.
     fn own_folder(name: &str, usual: &str) -> Option<PathBuf> {
@@ -24154,7 +24175,7 @@ pub mod library {
                 Some(f) => Config::from_file(f)?,
                 None => Config { folder: own_folder("XDG_DATA_HOME", ".local/share"), ..Default::default() },
             };
-            for (name, _) in SETTINGS {
+            for (name, _) in settings() {
                 let key = format!("LIT_{}", name.to_uppercase());
                 if let Ok(v) = std::env::var(if name == "database" { "LIT_DATABASE_URL" } else { &key }) {
                     c.set(name, &v)?;
@@ -24183,11 +24204,19 @@ pub mod library {
             Ok(())
         }
 
-        /// Changes one of the [`SETTINGS`]. An empty value takes it away.
+        /// Changes one of the [`settings`]. An empty value takes it away.
         pub fn set(&mut self, name: &str, value: &str) -> Result<()> {
             let value = value.trim().trim_matches('"').trim();
             let some = || Some(value.to_owned()).filter(|v| !v.is_empty());
-            match name.to_lowercase().replace([' ', '-'], "_").as_str() {
+            let known = name.to_lowercase().replace([' ', '-'], "_");
+            if let Some(k) = Key::ALL.into_iter().find(|k| k.setting().0 == known) {
+                match some() {
+                    Some(v) => self.net.keys.insert(k, v),
+                    None => self.net.keys.remove(&k),
+                };
+                return Ok(());
+            }
+            match known.as_str() {
                 "database" => self.database = value.to_owned(),
                 "name" => self.who = text::squeeze(value),
                 "folder" => self.folder = some().map(PathBuf::from),
@@ -24199,15 +24228,12 @@ pub mod library {
                     }
                 }
                 "email" => self.net.contact = some(),
-                "ncbi_key" => self.net.ncbi_key = some(),
-                "openalex_key" => self.net.openalex_key = some(),
-                "semantic_scholar_key" => self.net.semantic_scholar_key = some(),
                 "budget" => {
                     let n = value.trim_start_matches('$').parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0);
                     self.net.budget = Some(n.ok_or_else(|| Error::input(format!("\"budget\" is a number of dollars, not \"{value}\".")))?);
                 }
                 other => {
-                    let names = SETTINGS.map(|s| s.0);
+                    let names: Vec<&str> = settings().map(|s| s.0).collect();
                     let near = text::nearest(other, names.iter().copied()).map_or(String::new(), |n| format!(" Did you mean \"{n}\"?"));
                     return Err(Error::input(format!("There is no setting called \"{name}\".{near} There are: {}.", names.join(", "))));
                 }
@@ -24219,20 +24245,17 @@ pub mod library {
         pub fn written(&self) -> String {
             let folder = self.folder.as_ref().map(|f| f.display().to_string()).unwrap_or_default();
             let own = own_folder("XDG_DATA_HOME", ".local/share").map(|f| f.display().to_string()).unwrap_or_default();
-            let text = |v: &Option<String>| v.clone().unwrap_or_default();
-            let values = [
+            let own_words = [
                 self.database.clone(),
                 self.who.clone(),
                 if folder == own { String::new() } else { folder },
                 if self.net.offline { "yes" } else { "" }.to_owned(),
-                text(&self.net.contact),
-                text(&self.net.ncbi_key),
-                text(&self.net.openalex_key),
-                text(&self.net.semantic_scholar_key),
+                self.net.contact.clone().unwrap_or_default(),
                 self.net.budget.map(|b| b.to_string()).unwrap_or_default(),
             ];
+            let values = own_words.into_iter().chain(Key::ALL.map(|k| self.net.key(k).cloned().unwrap_or_default()));
             let mut s = "# Settings of litgraph. This file can hold passwords and keys: keep it to yourself.\n".to_owned();
-            for ((name, about), value) in SETTINGS.iter().zip(values) {
+            for ((name, about), value) in settings().zip(values) {
                 s.push_str(&format!("\n# {about}\n{}{name} = {value}\n", if value.is_empty() { "# " } else { "" }));
             }
             s
@@ -25396,7 +25419,7 @@ pub mod library {
 
         /// Adds every paper that the library knows to be linked to one of these.
         async fn collect(&self, from: &[i32], want: Want, found: &mut HashMap<i32, Linked>) -> Result<()> {
-            let entry = |found: &mut HashMap<i32, Linked>, id: i32, sources: i16, cites: Option<i32>, cited_by: Option<i32>| {
+            let entry = |found: &mut HashMap<i32, Linked>, id: i32, sources: i32, cites: Option<i32>, cited_by: Option<i32>| {
                 let l = found.entry(id).or_insert_with(|| Linked { id, ..Default::default() });
                 l.sources |= sources;
                 l.cites.extend(cites);
@@ -27462,7 +27485,7 @@ pub mod words {
         Search {
             query: Box<Query>,
             /// Services that found each paper, as [`Source::bit`].
-            from: HashMap<i32, i16>,
+            from: HashMap<i32, i32>,
             /// Several services were asked, so each paper says which of them found it.
             several: bool,
             /// Say also where in the record the words of the search stand.
@@ -27912,9 +27935,9 @@ pub mod cli {
     use crate::db::{Concept, Project, RunKind, Stage, Verdict};
     use crate::export::Format;
     use crate::ids::Id;
-    use crate::library::{self, Chain, Config, Fetched, Library, LoadPubMed, ReadText, SETTINGS, Search, Tell, is_pointer, services};
+    use crate::library::{self, Chain, Config, Fetched, Library, LoadPubMed, ReadText, Search, Tell, is_pointer, services};
     use crate::model::{Part, Source, Work};
-    use crate::net::{Net, Want};
+    use crate::net::{Key, Net, Want};
     use crate::query::Order;
     use crate::text::number;
     use crate::words::{self, Point, Reasons, many, names, papers, run_name, title, when};
@@ -28716,7 +28739,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 "{service} refused {} for coming too fast, which cost about {} seconds. It counts everyone who shares your internet address.{}",
                 many(held.times, "request", "requests"),
                 held.milliseconds / 1_000,
-                if service == "PubMed" && app.config.net.ncbi_key.is_none() {
+                if service == "PubMed" && app.config.net.key(Key::Ncbi).is_none() {
                     " A free key of your own avoids most of this: make one in the settings of your NCBI account, then type: lit setup --set ncbi_key=…"
                 } else {
                     ""
@@ -29771,7 +29794,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         }
         let address = if c.database.is_empty() { &usual.database } else { &c.database };
         if address.is_empty() {
-            let names: Vec<&str> = SETTINGS.iter().map(|s| s.0).collect();
+            let names: Vec<&str> = library::settings().map(|s| s.0).collect();
             return Err(Error::input(format!(
                 "Say where your database is: lit setup --database postgresql://name:password@localhost/lit\nOther settings: --set name=value, with {}.",
                 names.join(", ")

@@ -125,7 +125,8 @@ async fn what_can_be_asked_later_is_not_waited_for() {
 async fn refusals_come_back_as_plain_words() {
     let ask = |status: u16, body: &'static str, wait: Option<&'static str>| async move {
         let (set, seen) = server(move |_, _| wait.map_or(reply(status, body), |w| reply(status, body).with("retry-after", w))).await;
-        let net = Net::new(Settings { ncbi_key: Some("k3y-of-anna".into()), contact: Some("anna@example.org".into()), ..set }).unwrap();
+        let net = Net::new(Settings { keys: [(Key::Ncbi, "k3y-of-anna".into())].into(), contact: Some("anna@example.org".into()), ..set })
+            .unwrap();
         let started = Instant::now();
         let mut ask = Ask::new(Service::PubMed, "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi").with("term", "heart");
         ask.tries = Some(2);
@@ -185,8 +186,9 @@ async fn nothing_leaves_when_offline() {
 async fn each_key_goes_only_where_it_belongs() {
     let (set, seen) = server(|_, _| reply(200, "{}")).await;
     let secrets = ["anna@example.org", "ncbi-secret", "openalex-secret", "scholar-secret"];
-    let own = |i: usize| Some(secrets[i].to_owned());
-    let set = Settings { contact: own(0), ncbi_key: own(1), openalex_key: own(2), semantic_scholar_key: own(3), ..set };
+    let own = |i: usize| secrets[i].to_owned();
+    let keys = [(Key::Ncbi, own(1)), (Key::OpenAlex, own(2)), (Key::SemanticScholar, own(3))].into();
+    let set = Settings { contact: Some(own(0)), keys, ..set };
     assert!(!secrets.iter().any(|s| format!("{set:?}").contains(s)));
     let net = Net::new(set).unwrap();
     for (service, expected) in [
