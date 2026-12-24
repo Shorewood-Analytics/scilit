@@ -30499,7 +30499,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let s = self.lib.export(&ids, p.values.format.unwrap_or_default(), abstracts).await?;
             let Some(file) = out else {
                 // What is printed here is a file for another program, so this is said beside it.
-                words::saved(&p).iter().filter(|_| !self.quiet).for_each(|l| eprintln!("{l}"));
+                words::saved(&p).iter().filter(|_| !self.quiet && !self.json).for_each(|l| eprintln!("{l}"));
                 return Ok(Answer { json: json!({ "text": s, "profile": p }), text: s });
             };
             if file.exists() {

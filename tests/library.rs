@@ -1028,6 +1028,9 @@ fn the_commands_go_by_what_is_saved() {
         let a = lit(s, &["export", "pmid:11", "--offline"]);
         assert!(a.result.starts_with("@article{") && a.text.contains("From your profile: format bibtex."), "{}", a.text);
         assert!(lit(s, &["export", "pmid:11", "--as", "ris"]).text.starts_with("TY  - JOUR"));
+        for option in ["--quiet", "--json"] {
+            assert!(!lit(s, &["export", "pmid:11", option]).text.contains("From your profile"), "{option}");
+        }
 
         // As data: the values that count, and where each came from.
         let data = |args: &[&str]| -> serde_json::Value { serde_json::from_str(&lit(s, args).result).unwrap() };
