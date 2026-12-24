@@ -519,6 +519,31 @@ impl Store {
             .transpose()
     }
 
+    /// The work that an identifier names, with its key in the library. `key` is of the kind
+    /// [`crate::ids::Ids::keys`] gives, such as `doi:10.1/x`.
+    ///
+    /// # Errors
+    /// When the library cannot be read.
+    pub fn by_key(&self, key: &str) -> Result<Option<(i64, Work)>> {
+        let found: Option<(i64, String)> = self
+            .db()
+            .query_row(
+                "SELECT w.id, w.json FROM work_ids k JOIN works w ON w.id = k.work WHERE k.key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(failed("read"))?;
+        found
+            .map(|(id, j)| {
+                Ok((
+                    id,
+                    serde_json::from_str(&j).map_err(|e| Error::store("read", e))?,
+                ))
+            })
+            .transpose()
+    }
+
     /// Works in the library whose title, authors, abstract or journal hold all the words, the
     /// best fit first, at most `limit`. Words are matched whole, without regard to case or accents.
     ///

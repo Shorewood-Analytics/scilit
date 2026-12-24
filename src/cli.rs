@@ -5,6 +5,7 @@ use crate::engine::{Engine, Progress, Request};
 use crate::error::{Error, Result};
 use crate::model::{Route, Work};
 use crate::net::{Net, Settings};
+use crate::pick;
 use crate::sources;
 use crate::store::{Item, List, Run, SharedPace, Store};
 use clap::{Parser, Subcommand};
@@ -27,7 +28,8 @@ Type what you are looking for. No quotes or options are needed:
 
 Then:
 
-  lit show 2        the second work of the latest list in full, with its abstract
+  lit show 2        the work on line 2 of the latest list in full, with its abstract
+  lit show 1-3      several at once; an identifier works too
   lit find mindset  search the works already in the library
   lit library       how much the library holds
   lit where         where the library is kept
@@ -78,10 +80,11 @@ enum Command {
         #[arg(required = true, num_args = 1.., allow_hyphen_values = true)]
         words: Vec<String>,
     },
-    /// Show one work of the latest list in full
+    /// Show works of the latest list in full
     Show {
-        /// Its number in the list
-        number: u32,
+        /// The numbers in front of their lines, such as 2 or 1-3, or an identifier
+        #[arg(required = true, num_args = 1.., allow_hyphen_values = true)]
+        which: Vec<String>,
     },
     /// Search the works already in the library
     Find {
@@ -143,7 +146,6 @@ pub fn route(typed: &[String]) -> Vec<String> {
             words.push(arg);
         }
     }
-    let number = |w: &str| !w.is_empty() && w.len() <= 6 && w.chars().all(|c| c.is_ascii_digit());
     let (command, taken) = match (
         words.first().map(|w| w.to_lowercase()).as_deref(),
         words.len(),
@@ -160,7 +162,7 @@ pub fn route(typed: &[String]) -> Vec<String> {
         }
         (Some("search"), n) if n > 1 => ("search", 1),
         (Some("find"), n) if n > 1 => ("find", 1),
-        (Some("show"), 2) if number(words[1]) => ("show", 1),
+        (Some("show"), n) if n > 1 && pick::are_pointers(&words[1..]) => ("show", 1),
         (Some("library"), 1) => ("library", 1),
         (Some("where"), 1) => ("where", 1),
         (Some("sources"), 1) => ("sources", 1),
@@ -168,9 +170,7 @@ pub fn route(typed: &[String]) -> Vec<String> {
     };
     options.push(command.to_owned());
     if words.len() > taken {
-        if command != "show" {
-            options.push("--".to_owned());
-        }
+        options.push("--".to_owned());
         options.extend(words[taken..].iter().map(|w| (*w).to_owned()));
     }
     options
@@ -290,29 +290,45 @@ fn as_json<T: serde::Serialize>(value: &T) -> Result<String> {
 
 async fn run(args: Args) -> Result<String> {
     let path = library_path(&args);
+    // What needs neither the library nor the services.
     match &args.command {
-        Command::Search { words } => search(&args, words, &path).await,
-        Command::Show { number } => show(&args, *number, &path),
-        Command::Find { words } => find(&args, words, &path),
-        Command::Library => library(&args, &path),
-        Command::Where => Ok(format!(
-            "Library: {}\nFolder:  {}\n",
-            path.display(),
-            home().display()
-        )),
-        Command::Sources => Ok(services()),
+        Command::Where => {
+            return Ok(format!(
+                "Library: {}\nFolder:  {}\n",
+                path.display(),
+                home().display()
+            ));
+        }
+        Command::Sources => return Ok(services()),
+        _ => {}
+    }
+    // Everything else goes through one engine. A search that is to keep nothing gets none of
+    // the library; every other command is about the library.
+    let keep = !(args.no_save && matches!(args.command, Command::Search { .. }));
+    let engine = engine(&args, keep.then_some(path.as_path()))?;
+    match &args.command {
+        Command::Search { words } => search(&args, &engine, words, &path).await,
+        Command::Show { which } => show(&args, &engine, which),
+        Command::Find { words } => find(&args, &engine, words),
+        Command::Library => library(&args, &engine, &path),
+        Command::Where | Command::Sources => Ok(String::new()),
     }
 }
 
-async fn search(args: &Args, words: &[String], path: &std::path::Path) -> Result<String> {
-    let store = if args.no_save {
-        None
-    } else {
-        Some(Arc::new(Store::open(path)?))
-    };
+/// Whether to say on the terminal what is going on while it runs.
+fn loud(args: &Args) -> bool {
+    !args.quiet && std::io::stderr().is_terminal()
+}
+
+/// The one engine every command uses: the door to the services, the sources, and the library at
+/// `library` if one is to be kept.
+fn engine(args: &Args, library: Option<&std::path::Path>) -> Result<Engine> {
+    let store = library
+        .map(|path| Store::open(path).map(Arc::new))
+        .transpose()?;
     let pace = Arc::new(SharedPace::open(&home().join("pace.sqlite")));
     let net = Net::live(Settings::from_env(), pace)?;
-    let loud = !args.quiet && std::io::stderr().is_terminal();
+    let loud = loud(args);
     net.set_patience(u64::from(args.wait));
     net.on_wait(move |service, seconds| {
         if loud {
@@ -325,7 +341,16 @@ async fn search(args: &Args, words: &[String], path: &std::path::Path) -> Result
             );
         }
     });
-    let engine = Engine::new(net, sources::defaults(), store);
+    Ok(Engine::new(net, sources::defaults(), store))
+}
+
+async fn search(
+    args: &Args,
+    engine: &Engine,
+    words: &[String],
+    path: &std::path::Path,
+) -> Result<String> {
+    let loud = loud(args);
     let request = Request {
         words: words.to_vec(),
         top: usize::from(args.top),
@@ -374,25 +399,47 @@ fn requests(sent: &[crate::net::Sent]) -> String {
     out
 }
 
-fn show(args: &Args, number: u32, path: &std::path::Path) -> Result<String> {
-    let none = "There is no list yet. Look for something first, for example: lit carol dweck";
-    let run = Store::open(path)?
-        .run(None)?
-        .ok_or_else(|| Error::Usage(none.to_owned()))?;
-    let item = run
-        .items
-        .iter()
-        .find(|i| i.list == List::Main && i.place == number)
-        .ok_or_else(|| Error::Usage(format!("The latest list has no work number {number}.")))?;
-    if args.json {
-        as_json(item)
+fn show(args: &Args, engine: &Engine, which: &[String]) -> Result<String> {
+    let picked = engine.pick(which)?;
+    // A work that was pointed at by its number also says how it was found.
+    let run = if picked.iter().any(|p| p.line.is_some()) {
+        engine.library()?.run(None)?
     } else {
-        Ok(full(item))
+        None
+    };
+    let item = |p: &pick::Picked| {
+        p.line
+            .zip(run.as_ref())
+            .and_then(|(n, run)| run.items.get(n as usize - 1))
+    };
+    if args.json {
+        let shown: Vec<serde_json::Value> = picked
+            .iter()
+            .map(|p| match item(p) {
+                Some(item) => serde_json::to_value(item),
+                None => serde_json::to_value(p),
+            })
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| Error::File(format!("The answer could not be written as JSON: {e}")))?;
+        return match shown.as_slice() {
+            [one] => as_json(one),
+            many => as_json(&many),
+        };
     }
+    let texts: Vec<String> = picked
+        .iter()
+        .map(|p| match item(p) {
+            Some(item) => full(item),
+            None => full_work(&p.work, &[]),
+        })
+        .collect();
+    Ok(texts.join("\n"))
 }
 
-fn find(args: &Args, words: &[String], path: &std::path::Path) -> Result<String> {
-    let found = Store::open(path)?.find(&words.join(" "), u32::from(args.top))?;
+fn find(args: &Args, engine: &Engine, words: &[String]) -> Result<String> {
+    let found = engine
+        .library()?
+        .find(&words.join(" "), u32::from(args.top))?;
     if args.json {
         return as_json(&found.iter().map(|f| &f.1).collect::<Vec<&Work>>());
     }
@@ -412,8 +459,8 @@ fn find(args: &Args, words: &[String], path: &std::path::Path) -> Result<String>
     Ok(out)
 }
 
-fn library(args: &Args, path: &std::path::Path) -> Result<String> {
-    let c = Store::open(path)?.counts()?;
+fn library(args: &Args, engine: &Engine, path: &std::path::Path) -> Result<String> {
+    let c = engine.library()?.counts()?;
     if args.json {
         return as_json(&c);
     }
@@ -565,15 +612,22 @@ pub fn lists(run: &Run, library: &str) -> String {
         ),
     ];
     for (list, title) in titles {
-        let items: Vec<&Item> = run.items.iter().filter(|i| i.list == list).collect();
+        let items: Vec<(usize, &Item)> = run
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.list == list)
+            .collect();
         if items.is_empty() {
             continue;
         }
         if !title.is_empty() {
             let _ = writeln!(out, "\n{title}");
         }
-        for item in items {
-            let _ = writeln!(out, "\n{:>3}. {}", item.place, item.work.line());
+        for (n, item) in items {
+            // One run of numbers over all the lists: the number in front of a line is what
+            // `lit show` and every other command take.
+            let _ = writeln!(out, "\n{:>3}. {}", n + 1, item.work.line());
             let _ = writeln!(out, "     {}", facts(item));
             if let Some(link) = item.work.link() {
                 let _ = writeln!(out, "     {link}");
@@ -655,7 +709,12 @@ fn record(work: &Work) -> String {
 /// One work in full.
 #[must_use]
 pub fn full(item: &Item) -> String {
-    let w = &item.work;
+    full_work(&item.work, &item.routes)
+}
+
+/// A work in full, with the ways it was found when they are known.
+#[must_use]
+pub fn full_work(w: &Work, routes: &[Route]) -> String {
     let mut out = String::new();
     let mut line = |name: &str, value: &str| {
         if !value.is_empty() {
@@ -711,7 +770,7 @@ pub fn full(item: &Item) -> String {
         let licence = c.licence.as_ref().map_or_default(|l| format!(", {l}"));
         line("Copy", &format!("{} ({open}{licence})", c.url));
     }
-    for r in &item.routes {
+    for r in routes {
         line("Found", &found(r));
     }
     line("Record", &record(w));
@@ -761,17 +820,27 @@ mod tests {
 
     #[test]
     fn a_command_word_counts_only_when_what_follows_fits() {
-        assert_eq!(routed(&["show", "2"]), ["show", "2"]);
-        assert_eq!(routed(&["Show", "2"]), ["show", "2"]);
+        assert_eq!(routed(&["show", "2"]), ["show", "--", "2"]);
+        assert_eq!(routed(&["Show", "2"]), ["show", "--", "2"]);
+        assert_eq!(
+            routed(&["show", "2", "and", "4-6"]),
+            ["show", "--", "2", "and", "4-6"]
+        );
+        assert_eq!(routed(&["show", "all"]), ["show", "--", "all"]);
         assert_eq!(
             routed(&["show", "me", "the", "money"]),
             ["search", "--", "show", "me", "the", "money"]
         );
         assert_eq!(
-            routed(&["show", "1234567"]),
-            ["search", "--", "show", "1234567"],
-            "that is a PubMed number"
+            routed(&["show", "2", "cohorts"]),
+            ["search", "--", "show", "2", "cohorts"]
         );
+        assert_eq!(
+            routed(&["show", "1234567"]),
+            ["show", "--", "1234567"],
+            "the work with that PubMed number, from the library"
+        );
+        assert_eq!(routed(&["show"]), ["search", "--", "show"]);
         assert_eq!(routed(&["library"]), ["library"]);
         assert_eq!(
             routed(&["library", "anxiety"]),
@@ -994,6 +1063,30 @@ mod tests {
         assert!(
             text.contains("\nNothing was found.\n")
                 && text.ends_with("Nothing was kept in the library.\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn one_run_of_numbers_goes_over_all_the_lists() {
+        let mut run = sample();
+        for (list, title) in [(List::Books, "A book"), (List::Near, "A work by others")] {
+            let mut item = run.items[0].clone();
+            item.list = list;
+            item.work.title = title.into();
+            run.items.push(item);
+        }
+        let text = lists(&run, "/data/library.sqlite");
+        assert!(
+            text.contains("\n  1. Dweck & Leggett (1988). A social-cognitive"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nBooks\n\n  2. Dweck & Leggett (1988). A book"),
+            "{text}"
+        );
+        assert!(
+            text.contains("by other authors\n\n  3. Dweck & Leggett (1988). A work by others"),
             "{text}"
         );
     }

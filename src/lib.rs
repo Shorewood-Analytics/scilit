@@ -11,6 +11,9 @@
 //! 4. [`rank`] orders the works by citations and by closeness to the topic, where closeness also
 //!    comes from what the on-topic works cite.
 //! 5. [`store`] keeps works, records, links and runs in one file.
+//!
+//! Beside the pipeline: [`pick`] reads which works a person points at, and [`fulltext`] is the
+//! shape in which every reader hands on the text of a paper.
 
 pub mod cli;
 pub mod engine;
@@ -21,6 +24,7 @@ pub mod intent;
 pub mod merge;
 pub mod model;
 pub mod net;
+pub mod pick;
 pub mod rank;
 pub mod sources;
 pub mod store;
