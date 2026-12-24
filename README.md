@@ -1,0 +1,41 @@
+# litgraph
+
+Find, connect and organise scholarly literature, from one Rust library and one command, `lit`.
+
+> **State: first version of the core.** The library and the command work and are tested. The web server, the browser build, benchmarks and the full manual follow on this branch.
+
+## What it does
+
+- **Search** PubMed, Europe PMC, OpenAlex, Crossref, Semantic Scholar and ClinicalTrials.gov at once, with one PubMed-style search language. Every search is translated for each service, and what a service cannot do is said, not dropped in silence.
+- **Follow citations** backwards and forwards over several rounds, from one paper, a list or a project.
+- **Read papers** as PDF or as the XML of PubMed Central: title, abstract, sections, reference list, and every sentence that cites a reference.
+- **Check** papers and reference lists for retractions, corrections and expressions of concern.
+- **Organise** papers in projects with screening by two people, notes, tags, and export to RIS, BibTeX, CSL-JSON, CSV, APA and Vancouver.
+- **Know biomedical names**: MeSH with its narrower terms, gene symbols and aliases, variants (`p.Arg158Cys` is `R158C`), rsIDs and dataset numbers.
+
+## What leaves your computer
+
+Only searches and look-ups you ask for. Reading, importing and checking files sends nothing unless you add `--online`, and nothing about a private project is sent. `lit sent` lists every request that was made. Contact address and keys are not set unless you set them.
+
+## Start
+
+You need Rust 1.97 and PostgreSQL 14 or newer.
+
+```sh
+cargo install --path .        # puts the command `lit` on your path
+lit setup                     # asks for the address of your database, then prepares it
+lit load basics               # MeSH, genes, journals and the Retraction Watch list
+lit search 'heart failure CRISPR'
+lit chain 1-3 --rounds 2      # follow the first three papers of the last list
+lit read paper.pdf            # sends nothing
+lit help
+```
+
+## Test
+
+```sh
+cargo test
+LIT_TEST_DATABASE_URL=postgresql://user@localhost/postgres cargo test -- --include-ignored   # with a database
+```
+
+The tests with a database make databases of their own, named `lit_test_…`, and remove them again.
