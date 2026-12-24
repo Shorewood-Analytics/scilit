@@ -15642,7 +15642,8 @@ CREATE VIEW lit.paper AS
     #[derive(Clone, Debug)]
     pub struct Db {
         pool: Pool,
-        /// Under whose name searches, notes and judgements are kept.
+        /// Under whose name searches, notes, judgements and parameters are kept. A program that works for several people
+        /// gives each of them a clone with their name.
         pub who: String,
     }
 
@@ -25167,8 +25168,11 @@ pub mod library {
             let mut r = Report { name: "your library".into(), sent: q.canonical(), notes: left_out, ..Default::default() };
             let mut perhaps = Vec::new();
             if found.total == 0 && widen {
-                for w in q.wordings().iter().flat_map(|w| w.split(' ')).filter(|w| w.chars().count() > 3) {
+                let words = q.wordings().join(" ");
+                for w in words.split(' ').filter(|w| w.chars().count() > 3) {
+                    // What is searched for already is no help.
                     if let Some(s) = index.suggest(w)?
+                        && !words.split(' ').any(|a| a == s)
                         && !perhaps.iter().any(|(a, _)| a == w)
                     {
                         perhaps.push((w.to_owned(), s));
@@ -25716,9 +25720,8 @@ pub mod library {
                 matching = Some(list.len());
                 if judge < total {
                     let n = text::number(judge as i64);
-                    notes.push(format!(
-                        "Only the {n} most promising papers were compared with your search. Raise the limit to compare more."
-                    ));
+                    let with = words::narrowed(ask);
+                    notes.push(format!("Only the {n} most promising papers were compared with {with}. Raise the limit to compare more."));
                 }
             }
             list.truncate(limit);
@@ -25976,6 +25979,9 @@ pub mod library {
 
             // First by what ties them to these papers, then by citations as well, and of the best the records are read.
             let total = all.len();
+            if limit > 1_000 && total > 1_000 {
+                notes.push("At most 1,000 related papers are kept.".to_owned());
+            }
             let limit = limit.clamp(1, 1_000);
             let mut list: Vec<Relative> = all.into_iter().map(|(id, r)| Relative { id, ..r }).collect();
             list.sort_by(|a, b| b.ties.total_cmp(&a.ties).then(b.id.cmp(&a.id)));
@@ -26845,23 +26851,23 @@ pub mod library {
         }
     }
 
-    /// Services by the names a person types, separated by commas. "all" stands for all of them, and "library" for none,
-    /// because the library itself is searched in any case.
+    /// Services by the names a person types, separated by commas, by "and" or only by spaces. "all" stands for all of them,
+    /// and "library" for none, because the library itself is searched in any case.
     pub fn services(typed: &str, all: &[Source]) -> Result<Vec<Source>> {
+        let names = || all.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ");
+        let named = |s: String| match s.to_lowercase().as_str() {
+            "library" | "my library" | "mine" | "local" => Some(Vec::new()),
+            "all" | "everywhere" => Some(all.to_vec()),
+            _ => Source::parse(&s).map(|s| vec![s]),
+        };
         let mut out = Vec::new();
-        for s in typed.split([',', ';', '+']).map(str::trim).filter(|s| !s.is_empty()) {
-            if ["library", "my library", "mine", "local"].iter().any(|n| s.eq_ignore_ascii_case(n)) {
-                continue;
-            }
-            if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("everywhere") {
-                out.extend(all);
-                continue;
-            }
-            let names = || all.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ");
-            match Source::parse(s) {
-                Some(s) if all.contains(&s) => out.push(s),
-                Some(s) => return Err(Error::input(format!("{} cannot do this. Choose from: {}.", s.name(), names()))),
-                None => {
+        for part in typed.split([',', ';', '+', '&']) {
+            let words: Vec<&str> = part.split_whitespace().filter(|w| !w.eq_ignore_ascii_case("and")).collect();
+            let mut rest = &words[..];
+            while !rest.is_empty() {
+                // The longest name counts: "europe pmc" is one service, "pubmed openalex" are two.
+                let Some((n, some)) = (1..=rest.len().min(3)).rev().find_map(|n| Some((n, named(rest[..n].join(" "))?))) else {
+                    let s = rest.join(" ");
                     let k = s.to_lowercase();
                     return Err(Error::input(
                         if ["biorxiv", "medrxiv", "preprints", "preprint", "research square"].contains(&k.as_str()) {
@@ -26875,7 +26881,12 @@ pub mod library {
                             )
                         },
                     ));
+                };
+                if let Some(s) = some.iter().find(|s| !all.contains(s)) {
+                    return Err(Error::input(format!("{} cannot do this. Choose from: {}.", s.name(), names())));
                 }
+                out.extend(some);
+                rest = &rest[n..];
             }
         }
         let mut seen = HashSet::new();
@@ -27116,8 +27127,8 @@ pub mod library {
         }
     }
 
-    /// Whose value a parameter has.
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    /// Whose value a parameter has. What counts more comes first.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
     #[serde(rename_all = "snake_case")]
     pub enum Whose {
         /// Typed for this one command.
@@ -29362,9 +29373,17 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         p.show.filter(|n| *n > 0).unwrap_or(usize::MAX)
     }
 
-    /// How long a list has to be for what is kept, and for what is shown of it.
-    fn length(p: &Profile, from: usize) -> usize {
-        p.keep.unwrap_or(0).max(from.saturating_add(p.show.unwrap_or(0)).saturating_sub(1))
+    /// How long a list has to be: as long as it is to be kept. A wish to see more makes it longer only when it counts more
+    /// than that: typed more than saved, and saved more than the program's own.
+    fn length(p: &mut Joined, from: usize) -> usize {
+        let keep = p.values.keep.unwrap_or(0);
+        let last = from.saturating_add(p.values.show.unwrap_or(0)).saturating_sub(1);
+        let shown = if from > 1 { Some(&Whose::Typed) } else { p.whose.get("show") };
+        if last <= keep || shown >= p.whose.get("keep") {
+            return keep;
+        }
+        p.changed.remove("keep");
+        last
     }
 
     /// Waits until the person or the computer asks the program to stop. Returns the exit code that says who did.
@@ -29722,7 +29741,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let options = [("links", &a.links), ("direction", &direction), ("rounds", &a.rounds), ("follow", &a.follow), ("keep", &a.keep)];
             let typed = typed(options.into_iter().chain(a.view.options()))?;
             let into = self.project_id(&a.to).await?;
-            let p = self.joined(typed, &self.projects(into, &a.papers).await).await?;
+            let mut p = self.joined(typed, &self.projects(into, &a.papers).await).await?;
             let (groups, single): (Vec<String>, Vec<String>) =
                 library::rejoin(&a.papers).into_iter().partition(|w| Id::parse(w).is_none() && w.contains(':'));
             let mut sets = Vec::new();
@@ -29740,7 +29759,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 sets,
                 names,
                 most: a.most,
-                limit: length(&p.values, a.view.from),
+                limit: length(&mut p, a.view.from),
                 filter: a.only.clone(),
                 days: if a.fresh { 0 } else { own.days },
                 into,
@@ -29776,10 +29795,14 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let into = self.project_id(&to).await?;
             let mut p = self.joined(typed, &self.projects(into, words).await).await?.only(&["keep", "show", "abstracts"]);
             let of = self.pick(words, into).await?;
-            let r = self.lib.related(&of, length(&p.values, view.from), &words.join(" "), into).await?;
+            let r = self.lib.related(&of, length(&mut p, view.from), &words.join(" "), into).await?;
             let mut s = String::new();
             notes(&mut s, &r.notes);
-            put!(s, "{} related to {}, list {}:\n", papers(r.list.len()), papers(of.len()), r.run.id);
+            let found = match r.list.len() {
+                n if n < r.run.found.max(0) as usize => format!("The {} closest of {}", number(n), papers(r.run.found)),
+                n => papers(n),
+            };
+            put!(s, "{found} related to {}, list {}:\n", papers(of.len()), r.run.id);
             let ids: Vec<i32> = r.list.iter().map(|l| l.id).collect();
             let (list, data) = self.page(&ids, view.from, &mut p, &Reasons::related(&r.list, of.len())).await?;
             s.push_str(&list);
@@ -30157,11 +30180,11 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let Some((first, rest)) = words.split_first() else {
                 return Err(Error::input("Say what, for example: lit profile set services pubmed, europe pmc\nTo see all: lit profile"));
             };
-            // "rounds=2", "rounds = 2" and "rounds to 2" all mean "rounds 2".
-            let (name, value) = first.split_once('=').map_or((first.as_str(), None), |(n, v)| (n, Some(v.to_owned())));
+            // "rounds=2", "rounds = 2", "rounds: 2" and "rounds to 2" all mean "rounds 2".
+            let (name, value) = first.split_once(['=', ':']).map_or((first.as_str(), None), |(n, v)| (n, Some(v.to_owned())));
             let mut value: Vec<String> = value.into_iter().chain(rest.iter().cloned()).collect();
             if let Some(w) = value.first_mut() {
-                *w = w.trim_start_matches('=').to_owned();
+                *w = w.trim_start_matches(['=', ':']).to_owned();
                 if w.is_empty() || w.eq_ignore_ascii_case("to") {
                     value.remove(0);
                 }

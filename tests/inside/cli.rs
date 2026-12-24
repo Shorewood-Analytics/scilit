@@ -162,10 +162,18 @@ fn numbers_are_easy_to_read() {
 #[test]
 fn services_are_chosen_by_name() {
     let all = &Net::SEARCHABLE;
-    assert_eq!(services("pubmed, Europe PMC", all).unwrap(), [Source::PubMed, Source::EuropePmc]);
+    for typed in ["pubmed, Europe PMC", "PubMed and europepmc", "pubmed europe pmc", "pubmed & europe, medline"] {
+        assert_eq!(services(typed, all).unwrap(), [Source::PubMed, Source::EuropePmc], "{typed}");
+    }
     assert_eq!(services("all", all).unwrap().len(), all.len());
     assert_eq!(services("library", all).unwrap(), []);
-    for (typed, says) in [("biorxiv", "europepmc"), ("google scholar", "openalex"), ("icite", "cannot"), ("xyz", "do not know")] {
+    for (typed, says) in [
+        ("biorxiv", "europepmc"),
+        ("google scholar", "openalex"),
+        ("pubmed google scholar", "openalex"),
+        ("icite", "cannot"),
+        ("pubmed and xyz abc", "do not know the service \"xyz abc\""),
+    ] {
         assert!(services(typed, all).unwrap_err().to_string().contains(says), "{typed}");
     }
 }

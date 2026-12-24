@@ -208,6 +208,8 @@ fn what_a_profile_always_asks_for_is_joined_to_what_was_typed() {
         let found = lib.search(&dated).await.unwrap();
         assert!(found.hits.is_empty() && found.notes[0].contains("no day of publication in common"), "{:?}", found.notes);
         assert!(lib.search(&Search { typed: " ".into(), ..ask.clone() }).await.is_err(), "a profile alone is no search");
+        let found = lib.search(&Search { typed: "kidneys".into(), always: "1990:2000[dp]".into(), ..ask.clone() }).await.unwrap();
+        assert!(found.hits.is_empty() && found.perhaps.is_empty(), "the word is not misspelled: {:?}", found.perhaps);
         let strict = Search { always: "2015:2026[dp] AND (crispr".into(), strict: true, ..ask.clone() };
         assert!(lib.search(&strict).await.unwrap_err().to_string().contains("In the profile"));
 
@@ -263,6 +265,19 @@ fn a_chain_uses_links_that_are_known_already() {
         lib.db.add_links(&[(13, vec![30])], Source::OpenAlex, true).await.unwrap();
         let near = lib.related(&[11], 10, "x", None).await.unwrap();
         assert!(near.list.iter().any(|r| r.id == 13 && (r.shared > 0 || r.together > 0)), "{:?}", near.list);
+        // A list has its limits, and says so when it reaches them.
+        lib.db.add_links(&[(12, (2_000..4_100).collect())], Source::OpenAlex, true).await.unwrap();
+        let narrow =
+            Chain { typed: "x".into(), sets: vec![vec![12]], filter: "mice".into(), always: "2015:2026[dp]".into(), ..Default::default() };
+        let found = lib.chain(&narrow).await.unwrap();
+        let said = "Only the 2,000 most promising papers were compared with \"mice\" and \"2015:2026[dp]\".";
+        assert!(found.notes.iter().any(|n| n.starts_with(said)), "{:?}", found.notes);
+        let near = lib.related(&[12], 5_000, "x", None).await.unwrap();
+        assert!(
+            near.list.len() == 1_000 && near.run.found > 1_000 && near.notes.iter().any(|n| n.contains("At most 1,000")),
+            "{:?}",
+            near.notes
+        );
         assert_eq!(sent(&lib).await, Vec::<String>::new());
     });
 }
@@ -862,10 +877,11 @@ fn the_commands_go_by_what_is_saved() {
         old.date = Date::new(2010, 5, 0);
         lib.db.put(vec![old]).await.unwrap();
         lib.db.add_links(&[(11, vec![12, 13, 14])], Source::OpenAlex, true).await.unwrap();
+        // A line stands for a space inside of one argument.
         let try_all = |all: &[(&str, i32, &[&str], &[&str])]| {
             for (typed, code, says, silent) in all {
-                let args: Vec<&str> = typed.split(' ').chain(["--offline"]).collect();
-                let a = lit(s, &args);
+                let args: Vec<String> = typed.split(' ').chain(["--offline"]).map(|a| a.replace('_', " ")).collect();
+                let a = lit(s, &args.iter().map(String::as_str).collect::<Vec<_>>());
                 assert_eq!(a.code, *code, "{typed}\n{}", a.text);
                 says.iter().for_each(|w| assert!(a.text.contains(w), "{typed} should say {w:?}\n{}", a.text));
                 silent.iter().for_each(|w| assert!(!a.text.contains(w), "{typed} should not say {w:?}\n{}", a.text));
@@ -923,15 +939,36 @@ fn the_commands_go_by_what_is_saved() {
                 ],
                 &["You have saved"],
             ),
+            // The project is the one that is searched, that gets the papers, or that they are named by.
+            ("profile set order newest for Heart review", 0, &[], &[]),
+            ("profile set rounds 2 for Heart review", 0, &[], &[]),
+            (
+                "crispr --within Heart_review",
+                0,
+                &["\"Heart review\": order newest; abstracts yes.\nFrom your profile: always"],
+                &["rounds"],
+            ),
+            ("crispr --to Heart_review", 0, &["\"Heart review\": order newest; abstracts yes.\nFrom your profile: always"], &["rounds"]),
+            ("crispr --to Heart_review --order best", 0, &["\"Heart review\": abstracts yes.\n"], &["order"]),
+            ("crispr --to Heart_review --no-profile", 0, &["\n3 papers, search"], &["From"]),
+            ("chain project:Heart review", 0, &["From the profile of \"Heart review\": rounds 2"], &["order"]),
+            ("chain pmid:11 --to Heart_review", 0, &["From the profile of \"Heart review\": rounds 2"], &["order"]),
+            ("related pmid:14 --to Heart_review", 0, &["\"Heart review\": abstracts yes."], &["rounds", "always"]),
             // Chains and related papers.
             ("profile set direction to forward", 0, &["direction forward"], &[]),
             ("chain pmid:11", 0, &["always 2015:2026[dp]; direction forward.\n"], &["rounds", "\n1. "]),
             ("chain pmid:11 --both", 0, &["match \"2015:2026[dp]\"", "Kidneys"], &["direction", "long ago"]),
             ("chain pmid:11 --back --no-profile", 0, &["long ago"], &["From", "match"]),
-            ("profile set follow 7", 0, &[], &[]),
+            ("profile set follow: 7", 0, &["Saved in your profile: follow 7."], &[]),
             ("chain pmid:11 --both --rounds 1", 0, &["From your profile: always 2015:2026[dp].\n"], &["follow"]),
             ("chain pmid:11 --both --rounds 2", 0, &["From your profile: always 2015:2026[dp]; follow 7.\n"], &[]),
             ("chain pmid:11 --rounds 6", 2, &["\"rounds\" is a number from 1 to 5, not \"6\"."], &[]),
+            // A short list stays short until somebody asks to see more.
+            ("profile set keep 1", 0, &[], &[]),
+            ("related pmid:11", 0, &["From your profile: keep 1.\n", "\nThe 1 closest of 3 papers related to 1 paper, list"], &["\n2. "]),
+            ("related pmid:11 --show 5", 0, &["\n3 papers related to 1 paper, list", "\n3. "], &["From your profile"]),
+            ("related pmid:11 --show 5 --keep 2", 0, &["The 2 closest of 3 papers"], &["\n3. ", "From your profile"]),
+            ("chain pmid:11 --both --rounds 1", 0, &["keep 1.\n", "The 1 most promising"], &["\n2. "]),
             ("chain pmid:11 --both --forward", 2, &["cannot be used with"], &[]),
             ("history", 0, &["From your profile: show 2.", "always 2015:2026[dp] (", "Shown: the newest 2."], &[]),
             (
