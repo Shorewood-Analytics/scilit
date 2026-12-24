@@ -174,15 +174,10 @@ fn everything_follows_a_paper_to_its_pubmed_number() {
         assert_eq!(db.documents(&[77]).await.unwrap().len(), 1);
         assert!(db.get(&[77]).await.unwrap()[0].sources.contains(&Source::Crossref));
         // The index is told of both: the new number, and that the old one is gone.
-        let mut read = Vec::new();
-        let gone = db
-            .changed(&before, async |some| {
-                read.extend(some.into_iter().map(|r| r.0));
-                Ok(())
-            })
-            .await
-            .unwrap();
-        assert!(read.contains(&77) && gone == [old]);
+        let (to, mut from) = tokio::sync::mpsc::channel(9);
+        let gone = db.changed(&before, to).await.unwrap();
+        let read = from.recv().await.unwrap();
+        assert!(read.iter().any(|c| c.id == 77) && gone == [old]);
     });
 }
 
@@ -589,14 +584,16 @@ fn searches_projects_and_lists_are_remembered() {
             let hits: Vec<Hit> = found.iter().map(|id| Hit { id: *id, sources: 1, via: vec![] }).collect();
             runs.push(db.add_run(&Run { typed: typed.into(), project, ..Default::default() }, &hits).await.unwrap().0.id);
         }
-        // What was known before from searches with the same words: her own, or anybody's for the same project.
-        for (run, known) in [(runs[1], vec![1, 2]), (runs[2], vec![3]), (runs[4], vec![1, 2, 3])] {
-            let mut found = anna.series(run).await.unwrap();
-            found.sort_unstable();
-            assert_eq!(found, known);
+        // New is what searches with the same words had not found before: her own, or anybody's for the same project.
+        let hits = |ids: &[i32]| ids.iter().map(|id| Hit { id: *id, sources: 1, via: vec![] }).collect::<Vec<_>>();
+        let again = Run { typed: "something else".into(), detail: serde_json::json!({ "again": runs[0] }), ..Default::default() };
+        runs.push(anna.add_run(&again, &hits(&[3, 2, 1])).await.unwrap().0.id);
+        runs.push(bo.add_run(&Run { typed: "B".into(), project: Some(p.id), ..Default::default() }, &hits(&[3, 2, 1])).await.unwrap().0.id);
+        for (run, new) in [(0, vec![1]), (1, vec![2]), (2, vec![3]), (3, vec![2, 1]), (4, vec![3]), (5, vec![3]), (6, vec![])] {
+            assert_eq!(anna.news(runs[run]).await.unwrap(), new, "run {run}");
         }
         assert_eq!(anna.item_ids(p.id).await.unwrap(), [2, 1, 3], "a project keeps what was found for it, in that order");
-        assert_eq!(anna.routes(1).await.unwrap().len(), 2);
+        assert_eq!(anna.routes(1).await.unwrap().len(), 4);
 
         anna.set_shown(&[3, 1]).await.unwrap();
         assert_eq!((anna.shown().await.unwrap(), bo.shown().await.unwrap()), (vec![3, 1], vec![]), "each person has a list");
@@ -609,7 +606,7 @@ fn searches_projects_and_lists_are_remembered() {
         assert!(anna.private_projects(&[4]).await.unwrap().is_empty());
         anna.remove_project(p.id).await.unwrap();
         let kept = anna.runs(None, 10).await.unwrap().len() + bo.runs(None, 10).await.unwrap().len();
-        assert_eq!(kept, 5, "the record of what was done stays");
+        assert_eq!(kept, 7, "the record of what was done stays");
         assert_eq!(anna.get(&[1, 2]).await.unwrap().len(), 2, "the papers stay");
     });
 }

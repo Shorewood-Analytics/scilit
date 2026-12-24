@@ -11,6 +11,7 @@ use litgraph::library::*;
 use litgraph::model::*;
 use litgraph::net::Want;
 use litgraph::query::Order;
+use litgraph::words::Reader;
 use litgraph::{Error, export, refs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -85,19 +86,7 @@ fn nothing_about_a_private_project_is_sent() {
         assert!(e.contains("Secret plans") && e.contains("--online"), "it says so and does not quietly search less: {e}");
         assert_eq!(lib.search(&Search { sources: vec![], ..ask }).await.unwrap().hits.len(), 2, "the library itself can be searched");
 
-        let chain = Chain {
-            typed: "x".into(),
-            sets: vec![vec![11]],
-            want: Want::BOTH,
-            sources: vec![Source::ICite, Source::OpenAlex, Source::Crossref],
-            rounds: 2,
-            follow: 5,
-            most: 0,
-            limit: 10,
-            filter: String::new(),
-            days: 30,
-            into: None,
-        };
+        let chain = Chain { typed: "x".into(), sets: vec![vec![11]], rounds: 2, follow: 5, limit: 10, ..Default::default() };
         let found = lib.chain(&chain).await.unwrap();
         assert!(found.notes.iter().any(|n| n.contains("private")), "a paper of the project is private too: {:?}", found.notes);
         lib.related(&[11], 10, "x", None).await.unwrap();
@@ -179,13 +168,9 @@ fn a_chain_uses_links_that_are_known_already() {
             sets: vec![vec![11, 12]],
             want: Want { references: false, citing: true },
             sources: vec![Source::OpenAlex],
-            rounds: 1,
             follow: 5,
-            most: 0,
             limit: 10,
-            filter: String::new(),
-            days: 30,
-            into: None,
+            ..Default::default()
         };
         let found = lib.chain(&chain).await.unwrap();
         assert_eq!((found.total, found.list[0].id, found.list[0].yours), (3, 20, 2), "the paper that cites both comes first");
@@ -459,4 +444,76 @@ fn an_audit_counts_what_is_cited() {
     let audit = refs::audit(&paper);
     assert_eq!(audit.uses.iter().map(|u| u.mentions).collect::<Vec<_>>(), [1, 1, 0]);
     assert!(is_article(ARTICLE.as_bytes()) && is_article(b"%PDF-1.7") && !is_article(b"TY  - JOUR"));
+}
+
+/// The library words its advice for the terminal. Whoever reads it elsewhere must not be told to type a command, unless it
+/// says that the place for it is a terminal.
+#[test]
+fn advice_for_the_terminal_is_reworded_for_pages_and_programs() {
+    let source = include_str!("../src/lib.rs");
+    let own = |start: &str, end: &str| {
+        let from = source.find(start).unwrap();
+        from..from + source[from..].find(end).unwrap()
+    };
+    // The command line speaks to the terminal, and the table is what is tested here.
+    let (table, cli) = (own("const ADVICE", "];"), own("\npub mod cli {", "\n}\n"));
+    let quoted = regex::Regex::new(r#""((?:[^"\\]|\\.)*)""#).unwrap();
+    let command = regex::Regex::new(r"\blit (?:[a-z]+|\{)|--[a-z]+").unwrap();
+    let mut seen = 0;
+    let mut at = 0;
+    for line in source.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        if table.contains(&start) || cli.contains(&start) || line.trim_start().starts_with("//") {
+            continue;
+        }
+        for q in quoted.captures_iter(line).filter(|q| command.is_match(&q[1])) {
+            let text = q[1].replace("\\n", "\n").replace("\\\"", "\"");
+            seen += 1;
+            assert_eq!(Reader::Terminal.hears(&text), text);
+            for reader in [Reader::Page, Reader::Program] {
+                let new = reader.hears(&text);
+                let said = new.to_lowercase().split_once("in a terminal").map_or(new.clone(), |(before, _)| new[..before.len()].to_owned());
+                assert!(!command.is_match(&said), "{reader:?} is told: {new}");
+            }
+        }
+    }
+    assert!(seen > 25, "only {seen} pieces of advice were found, so the test does not see what it should");
+    let e = Reader::Page.hears("There is no project yet. Make one with: lit project new \"Heart review\"\nThat is all.");
+    assert_eq!(e, "There is no project yet. Make one on the page “Projects”.\nThat is all.");
+    let e = Reader::Program.hears("Without the 2 papers that you excluded from \"A\". To list what was excluded: lit list excluded:A");
+    assert_eq!(e, "Without the 2 papers that you excluded from \"A\". What was excluded is in excluded:A");
+}
+
+/// A server runs the jobs of the library in the background, on any of its threads. This is never called: it only has to
+/// compile.
+#[allow(dead_code)]
+fn every_job_can_run_in_the_background(l: &Library, s: &Search, c: &Chain, p: &LoadPubMed) {
+    fn moves<T: Send>(_: T) {}
+    moves(Library::open(Config::default(), Arc::new(|_| ())));
+    moves(l.search(s));
+    moves(l.chain(c));
+    moves(l.related(&[1], 5, "", None));
+    moves(l.again(1));
+    moves(l.list(1, false));
+    moves(l.rows(&[1], 1));
+    moves(l.show(1));
+    moves(l.pick(&[], None));
+    moves(l.obtain(&[Id::Pmid(1)], None));
+    moves(l.complete(&mut Vec::new()));
+    moves(l.read(Vec::new(), "", None, false));
+    moves(l.fetch_texts(&[1]));
+    moves(l.confirm(1, 1, 1));
+    moves(l.check(&[1], false));
+    moves(l.import(b"", "", None, false));
+    moves(l.export(&[1], export::Format::Ris, false));
+    moves(l.load_pubmed(p));
+    moves(l.load_mesh());
+    moves(l.load_genes());
+    moves(l.load_journals());
+    moves(l.load_retractions());
+    moves(l.load_basics(&Basic::ALL));
+    moves(l.sync());
+    moves(l.rebuild());
+    moves(l.keep_log());
 }

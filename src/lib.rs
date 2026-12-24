@@ -14033,7 +14033,7 @@ pub mod chain {
     use super::*;
     use crate::model::Work;
     use crate::query::is_stopword;
-    use serde::Serialize;
+    use serde::{Deserialize, Serialize};
     use std::collections::{BTreeMap, BTreeSet, HashMap};
 
     /// A paper whose links were followed.
@@ -14047,7 +14047,7 @@ pub mod chain {
     }
 
     /// A paper that a chain found.
-    #[derive(Clone, Debug, Default, PartialEq, Serialize)]
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
     pub struct Linked {
         pub id: i32,
         /// How many of the person's own papers it is linked to.
@@ -15220,6 +15220,7 @@ pub mod db {
     use crate::refs::Certainty;
     use crate::xml::{Keep, MeshHeading};
     use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime, Transaction};
+    use futures::future::BoxFuture;
     use futures::{SinkExt, TryStreamExt};
     use serde::{Deserialize, Serialize};
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -15712,7 +15713,7 @@ CREATE VIEW lit.paper AS
             let mut c = self.client().await?;
             let t = c.transaction().await.map_err(fail)?;
             t.batch_execute(STILL).await.map_err(fail)?;
-            let ids = renumbered(ids, &moved(&*t, ids.iter().copied()).await?);
+            let ids = renumbered(ids, &moved(&*t, own(ids.iter().copied())).await?);
             let mut p: Vec<&(dyn ToSql + Sync)> = vec![&ids];
             p.extend(more);
             let n = t.execute(sql, &p).await.map_err(fail)?;
@@ -15722,8 +15723,11 @@ CREATE VIEW lit.paper AS
 
         /// Which of these papers have been joined with another record since, and the number that each has now. A paper
         /// known by its DOI alone gets the number of its PubMed record as soon as that is found.
-        pub async fn moved(&self, ids: impl IntoIterator<Item = i32>) -> Result<HashMap<i32, i32>> {
-            moved(&**self.client().await?, ids).await
+        pub fn moved(&self, ids: impl IntoIterator<Item = i32>) -> BoxFuture<'_, Result<HashMap<i32, i32>>> {
+            // Boxed, so that the kind of list that is handed in does not become part of the future. The compiler could not
+            // tell then that the future may go to another thread.
+            let ids = own(ids);
+            Box::pin(async move { if ids.is_empty() { Ok(HashMap::new()) } else { moved(&**self.client().await?, ids).await } })
         }
         /// The same papers by the numbers they have now, each once.
         pub async fn current(&self, ids: &[i32]) -> Result<Vec<i32>> {
@@ -15733,6 +15737,17 @@ CREATE VIEW lit.paper AS
 
     // ---- papers --------------------------------------------------------------------------------------
 
+    /// A paper as the search index needs it.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Changed {
+        pub id: i32,
+        /// The [`Work`] as JSON.
+        pub record: String,
+        pub cited_by: Option<i32>,
+        /// The full text, if the library has it. The passages are parted by U+001F.
+        pub text: String,
+    }
+
     /// Papers and links are changed by one program at a time. So two searches cannot store the same new paper twice, and
     /// none waits for another that waits for it.
     const TURN: &str = "SELECT pg_advisory_xact_lock(7117002)";
@@ -15740,9 +15755,13 @@ CREATE VIEW lit.paper AS
     /// Holds back the joining of records until the transaction ends, so that papers keep their numbers for so long.
     const STILL: &str = "SELECT pg_advisory_xact_lock_shared(7117002)";
 
-    /// Which of these papers were joined with another record, and the number that each goes by now.
-    async fn moved(c: &(impl tokio_postgres::GenericClient + Sync), ids: impl IntoIterator<Item = i32>) -> Result<HashMap<i32, i32>> {
-        let own: Vec<i32> = ids.into_iter().filter(|i| *i >= FIRST_LOCAL_ID).collect();
+    /// Those of these papers that go by a number of the library itself. Only such a number can change.
+    fn own(ids: impl IntoIterator<Item = i32>) -> Vec<i32> {
+        ids.into_iter().filter(|i| *i >= FIRST_LOCAL_ID).collect()
+    }
+
+    /// Which of these papers were joined with another record, and the number that each goes by now. See [`own`].
+    async fn moved(c: &(impl tokio_postgres::GenericClient + Sync), own: Vec<i32>) -> Result<HashMap<i32, i32>> {
         if own.is_empty() {
             return Ok(HashMap::new());
         }
@@ -16082,7 +16101,7 @@ CREATE VIEW lit.paper AS
 
         /// Numbers of papers by any identifier, in the order asked for.
         pub async fn find(&self, ids: &[Id]) -> Result<Vec<Option<i32>>> {
-            let found = lookup(&**self.client().await?, ids.iter()).await?;
+            let found = lookup(&**self.client().await?, ids).await?;
             Ok(ids.iter().map(|i| found.get(i).and_then(|v| v.first()).copied()).collect())
         }
 
@@ -16096,12 +16115,9 @@ CREATE VIEW lit.paper AS
             Ok((r.get(0), r.get(1)))
         }
 
-        /// Hands over every record changed since `since`, in portions, each with its full text if there is one.
-        pub async fn changed(
-            &self,
-            since: &str,
-            mut each: impl AsyncFnMut(Vec<(i32, String, Option<i32>, String)>) -> Result<()>,
-        ) -> Result<Vec<i32>> {
+        /// Hands over every record changed since `since`, in portions of up to 500. Waits when nobody takes them, and ends
+        /// early when nobody listens any more. The answer names the papers that are gone.
+        pub async fn changed(&self, since: &str, to: tokio::sync::mpsc::Sender<Vec<Changed>>) -> Result<Vec<i32>> {
             let c = self.client().await?;
             let gone = c.query("SELECT id FROM lit.gone WHERE rev >= $1::text::xid8", &[&since]).await.map_err(fail)?;
             let sql = "SELECT w.id, w.body::text, w.cited_by, coalesce((SELECT string_agg(p.text, E'\\x1f' ORDER BY p.document_id, p.nr)
@@ -16111,13 +16127,13 @@ CREATE VIEW lit.paper AS
             let mut rows = std::pin::pin!(rows);
             let mut some = Vec::new();
             while let Some(r) = rows.try_next().await.map_err(fail)? {
-                some.push((r.get(0), r.get(1), r.get(2), r.get(3)));
-                if some.len() == 500 {
-                    each(std::mem::take(&mut some)).await?;
+                some.push(Changed { id: r.get(0), record: r.get(1), cited_by: r.get(2), text: r.get(3) });
+                if some.len() == 500 && to.send(std::mem::take(&mut some)).await.is_err() {
+                    return Ok(Vec::new());
                 }
             }
             if !some.is_empty() {
-                each(some).await?;
+                let _ = to.send(some).await;
             }
             Ok(gone.iter().map(|r| r.get(0)).collect())
         }
@@ -16181,10 +16197,7 @@ CREATE VIEW lit.paper AS
     }
 
     /// Finds the numbers of papers by identifier. A DOI can lead to several.
-    async fn lookup<'a>(
-        c: &(impl tokio_postgres::GenericClient + Sync),
-        ids: impl Iterator<Item = &'a Id>,
-    ) -> Result<HashMap<Id, Vec<i32>>> {
+    async fn lookup(c: &(impl tokio_postgres::GenericClient + Sync), ids: &[Id]) -> Result<HashMap<Id, Vec<i32>>> {
         let (mut numbers, mut pmcids, mut dois, mut alex, mut trials, mut names) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for id in ids {
@@ -16241,7 +16254,7 @@ CREATE VIEW lit.paper AS
 
     /// Joins new records with each other and with those in the library. Also says which slot each record went to.
     async fn join(t: &Transaction<'_>, works: Vec<Work>) -> Result<(Vec<Slot>, Vec<usize>)> {
-        let known = lookup(&**t, works.iter().flat_map(|w| w.ids.list()).collect::<Vec<_>>().iter()).await?;
+        let known = lookup(&**t, &works.iter().flat_map(|w| w.ids.list()).collect::<Vec<_>>()).await?;
         let mut there: BTreeSet<i32> = known.values().flatten().copied().collect();
         // Records without a known identifier may still be there under the same title.
         let strange: Vec<i64> =
@@ -16651,7 +16664,7 @@ CREATE VIEW lit.paper AS
             let mut c = self.client().await?;
             let t = c.transaction().await.map_err(fail)?;
             t.batch_execute(TURN).await.map_err(fail)?;
-            let now = moved(&*t, rows.iter().flat_map(|r| r.1.iter().copied().chain([r.0]))).await?;
+            let now = moved(&*t, own(rows.iter().flat_map(|r| r.1.iter().copied().chain([r.0])))).await?;
             let new = |id: &i32| now.get(id).copied().unwrap_or(*id);
             for some in rows.chunks(5_000) {
                 if now.is_empty() {
@@ -16701,7 +16714,7 @@ CREATE VIEW lit.paper AS
             let sql = "INSERT INTO lit.asked (work_id, source, citing, told, got, note) VALUES ($1, $2, $3, $4, $5, $6)
                        ON CONFLICT (work_id, source, citing) DO UPDATE SET at = now(), told = excluded.told, got = excluded.got, note = excluded.note";
             t.batch_execute(STILL).await.map_err(fail)?;
-            let now = moved(&*t, rows.iter().map(|r| r.0)).await?;
+            let now = moved(&*t, own(rows.iter().map(|r| r.0))).await?;
             let sql = t.prepare_cached(sql).await.map_err(fail)?;
             for (id, a) in rows {
                 let id = now.get(id).unwrap_or(id);
@@ -16732,7 +16745,7 @@ CREATE VIEW lit.paper AS
             let mut c = self.client().await?;
             let t = c.transaction().await.map_err(fail)?;
             t.batch_execute(TURN).await.map_err(fail)?;
-            let now = moved(&*t, counts.iter().map(|c| c.0)).await?;
+            let now = moved(&*t, own(counts.iter().map(|c| c.0))).await?;
             let ids: Vec<i32> = counts.iter().map(|c| now.get(&c.0).copied().unwrap_or(c.0)).collect();
             t.execute(sql, &[&ids, &n, &(source as i16)]).await.map_err(fail)?;
             t.commit().await.map_err(fail)
@@ -17162,7 +17175,7 @@ CREATE VIEW lit.paper AS
             let mut c = self.client().await?;
             let t = c.transaction().await.map_err(fail)?;
             t.batch_execute(STILL).await.map_err(fail)?;
-            let now = moved(&*t, hits.iter().flat_map(|h| h.via.iter().copied().chain([h.id]))).await?;
+            let now = moved(&*t, own(hits.iter().flat_map(|h| h.via.iter().copied().chain([h.id])))).await?;
             let hits = join_hits(hits, &now);
             let sql = format!(
                 "INSERT INTO lit.run (who, kind, project_id, typed, detail, found) VALUES ($1, $2, $3, $4, $5::text::json, $6)
@@ -17213,13 +17226,15 @@ CREATE VIEW lit.paper AS
             let rows = self.rows("SELECT work_id, sources, via FROM lit.route WHERE run_id = $1 ORDER BY place", &[&run]).await?;
             Ok(rows.iter().map(|r| Hit { id: r.get(0), sources: r.get(1), via: r.get(2) }).collect())
         }
-        /// All papers that a search has found so far: itself, its repetitions, and other searches of the same person or
-        /// for the same project with the same words.
-        pub async fn series(&self, run: i32) -> Result<Vec<i32>> {
-            let sql = "SELECT DISTINCT o.work_id FROM lit.run f
-                       JOIN lit.run r ON r.id = f.id OR r.detail->>'again' = f.id::text OR (r.kind = f.kind AND lower(r.typed) = lower(f.typed)
-                            AND CASE WHEN f.project_id IS NULL THEN r.project_id IS NULL AND r.who = f.who ELSE r.project_id = f.project_id END)
-                       JOIN lit.route o ON o.run_id = r.id WHERE f.id = $1";
+        /// Papers that this run found and no earlier run of the same search did, in its order. Runs belong together when one
+        /// repeats the other, and when the same person, or anybody for the same project, searched for the same words.
+        pub async fn news(&self, run: i32) -> Result<Vec<i32>> {
+            let sql = "WITH f AS (SELECT f.* FROM lit.run r JOIN lit.run f ON f.id = coalesce((r.detail->>'again')::int4, r.id) WHERE r.id = $1),
+                       before AS (SELECT e.id FROM lit.run e, f WHERE e.id < $1 AND (e.id = f.id OR e.detail->>'again' = f.id::text
+                            OR (e.kind = f.kind AND lower(e.typed) = lower(f.typed)
+                                AND CASE WHEN f.project_id IS NULL THEN e.project_id IS NULL AND e.who = f.who ELSE e.project_id = f.project_id END)))
+                       SELECT o.work_id FROM lit.route o WHERE o.run_id = $1
+                       AND NOT EXISTS (SELECT FROM lit.route p JOIN before ON before.id = p.run_id WHERE p.work_id = o.work_id) ORDER BY o.place";
             Ok(self.rows(sql, &[&run]).await?.iter().map(|r| r.get(0)).collect())
         }
         /// Every way in which this paper was found.
@@ -17501,7 +17516,7 @@ CREATE VIEW lit.paper AS
             let mut c = self.client().await?;
             let t = c.transaction().await.map_err(fail)?;
             t.batch_execute(STILL).await.map_err(fail)?;
-            let ids = renumbered(ids, &moved(&*t, ids.iter().copied()).await?);
+            let ids = renumbered(ids, &moved(&*t, own(ids.iter().copied())).await?);
             let mut j = Judged::default();
             if stage == Stage::FullText && verdict != Verdict::Waiting {
                 let sql = "INSERT INTO lit.decision (project_id, work_id, who, stage, verdict, settles, reason)
@@ -17726,7 +17741,7 @@ CREATE VIEW lit.paper AS
             let mut c = self.client().await?;
             let t = c.transaction().await.map_err(fail)?;
             t.batch_execute(TURN).await.map_err(fail)?;
-            let now = moved(&*t, d.cited.iter().flatten().map(|c| c.0).chain([d.work])).await?;
+            let now = moved(&*t, own(d.cited.iter().flatten().map(|c| c.0).chain([d.work]))).await?;
             let new = |id: i32| now.get(&id).copied().unwrap_or(id);
             let d = NewDocument { work: new(d.work), ..d };
             let list = &d.paper.work.references;
@@ -17864,7 +17879,7 @@ CREATE VIEW lit.paper AS
             let mut c = self.client().await?;
             let t = c.transaction().await.map_err(fail)?;
             t.batch_execute(TURN).await.map_err(fail)?;
-            let now = moved(&*t, found.iter().map(|f| f.1)).await?;
+            let now = moved(&*t, own(found.iter().map(|f| f.1))).await?;
             for (nr, cited, sure) in found {
                 let cited = now.get(cited).unwrap_or(cited);
                 let sql = "UPDATE lit.listed SET cited = $3, certainty = $4 WHERE document_id = $1 AND nr = $2";
@@ -24053,6 +24068,7 @@ pub mod library {
     use crate::net::{Links, Looked, Net, Other, PubMedFile, Want};
     use crate::query::{self, Doc, Looser, Order, Query};
     use crate::refs::{self, Certainty, Choice, Sameness};
+    use crate::words::{Reasons, papers, papers_are};
     use crate::xml::Keep;
     use futures::StreamExt;
     use serde::{Deserialize, Serialize};
@@ -24224,27 +24240,32 @@ pub mod library {
 
         /// Writes the settings file so that only the person can read it.
         pub fn save(&self, file: &Path) -> Result<()> {
-            use std::io::Write;
-            let bad = |e: std::io::Error| Error::Io(format!("The settings cannot be written to {}: {e}", file.display()));
-            if let Some(folder) = file.parent() {
-                std::fs::create_dir_all(folder).map_err(bad)?;
-            }
-            // First beside it, so that an interrupted write does not destroy the old settings.
-            let new = file.with_extension("new");
-            let mut how = std::fs::OpenOptions::new();
-            how.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-                how.mode(0o600);
-                if new.exists() {
-                    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600)).map_err(bad)?;
-                }
-            }
-            let mut f = how.open(&new).map_err(bad)?;
-            f.write_all(self.written().as_bytes()).and_then(|()| f.sync_all()).map_err(bad)?;
-            std::fs::rename(&new, file).map_err(bad)
+            write_own(file, &self.written())
         }
+    }
+
+    /// Writes a file that only the person can read.
+    pub fn write_own(file: &Path, text: &str) -> Result<()> {
+        use std::io::Write;
+        let bad = |e: std::io::Error| Error::Io(format!("The file {} cannot be written: {e}", file.display()));
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder).map_err(bad)?;
+        }
+        // First beside it, so that an interrupted write does not destroy the old one.
+        let new = file.with_extension("new");
+        let mut how = std::fs::OpenOptions::new();
+        how.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            how.mode(0o600);
+            if new.exists() {
+                std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600)).map_err(bad)?;
+            }
+        }
+        let mut f = how.open(&new).map_err(bad)?;
+        f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).map_err(bad)?;
+        std::fs::rename(&new, file).map_err(bad)
     }
 
     struct Inner {
@@ -24252,13 +24273,6 @@ pub mod library {
         folder: Option<PathBuf>,
         /// Only one update of the index at a time.
         turn: tokio::sync::Mutex<()>,
-        tell: Tell,
-    }
-
-    impl Inner {
-        fn tell(&self, s: &str) {
-            (self.tell)(s);
-        }
     }
 
     /// The library. Cheap to clone.
@@ -24268,6 +24282,7 @@ pub mod library {
         pub net: Net,
         /// The person has said that this may be sent, even if the project is private or everything is offline otherwise.
         pub may_send: bool,
+        tell: Tell,
         inner: Arc<Inner>,
     }
 
@@ -24297,10 +24312,27 @@ pub mod library {
         Error::Index(format!("The search index could not be updated: {e}"))
     }
 
+    /// Puts papers into the index. An index that is made anew holds none of them yet.
+    fn write_papers(writer: &crate::index::Writer, some: Vec<crate::db::Changed>, anew: bool) -> Result<()> {
+        for c in some {
+            let mut w: Work =
+                serde_json::from_str(&c.record).map_err(|e| Error::Database(format!("Record {} cannot be read: {e}", c.id)))?;
+            w.cited_by = c.cited_by.map(|n| n as u32);
+            if w.deleted || w.title.is_empty() && !w.has_abstract() {
+                writer.remove(c.id);
+            } else if anew {
+                writer.add(c.id, &w, &c.text)?;
+            } else {
+                writer.put(c.id, &w, &c.text)?;
+            }
+        }
+        Ok(())
+    }
+
     impl Library {
         pub async fn open(config: Config, tell: Tell) -> Result<Library> {
             if config.database.trim().is_empty() {
-                return Err(Error::input("lit does not know yet where to keep your library. Run: lit setup"));
+                return Err(Error::input("You have not said yet where to keep your library. Run: lit setup"));
             }
             let db = Db::connect(&config.database, &config.who, if config.connections == 0 { 8 } else { config.connections }).await?;
             let net = Net::new(config.net)?;
@@ -24316,7 +24348,15 @@ pub mod library {
                     Index::open(f)
                 })?,
             };
-            Ok(Library { db, net, may_send: false, inner: Arc::new(Inner { index, folder, turn: tokio::sync::Mutex::new(()), tell }) })
+            Ok(Library { db, net, may_send: false, tell, inner: Arc::new(Inner { index, folder, turn: tokio::sync::Mutex::new(()) }) })
+        }
+
+        /// The same library, but what it says while it works goes to `tell`.
+        pub fn telling(&self, tell: Tell) -> Library {
+            Library { tell, ..self.clone() }
+        }
+        fn tell(&self, s: &str) {
+            (self.tell)(s);
         }
 
         /// The search index. Call [`Library::sync`] first to have the newest papers in it.
@@ -24331,7 +24371,7 @@ pub mod library {
         pub async fn keep_log(&self) -> Result<()> {
             let (rows, dropped) = self.net.take_log();
             if dropped > 0 {
-                self.inner.tell(&format!(
+                self.tell(&format!(
                     "{dropped} requests were sent but are missing from the list of requests, because there were too many at once."
                 ));
             }
@@ -24379,7 +24419,7 @@ pub mod library {
                 return Ok(Synced::default());
             }
             if changed > 5_000 {
-                self.inner.tell(&format!("Updating the search index: {changed} papers."));
+                self.tell(&format!("Updating the search index: {changed} papers."));
             }
             let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
             let memory = if changed > 20_000 { threads * 128 } else { threads * 20 } * 1_000_000;
@@ -24394,37 +24434,25 @@ pub mod library {
             if since == 0 {
                 writer.clear()?;
             }
-            let mut jobs: JoinSet<Result<()>> = JoinSet::new();
-            let gone = self
-                .db
-                .changed(&since.to_string(), async |some| {
+            let (to, mut from) = tokio::sync::mpsc::channel(1);
+            let taking = async {
+                let mut jobs: JoinSet<Result<()>> = JoinSet::new();
+                while let Some(some) = from.recv().await {
                     while jobs.len() > threads {
                         if let Some(done) = jobs.join_next().await {
                             done.map_err(worker_failed)??;
                         }
                     }
                     let writer = writer.clone();
-                    jobs.spawn_blocking(move || {
-                        for (id, body, cited_by, full) in some {
-                            let mut w: Work =
-                                serde_json::from_str(&body).map_err(|e| Error::Database(format!("Record {id} cannot be read: {e}")))?;
-                            w.cited_by = cited_by.map(|n| n as u32);
-                            if w.deleted || w.title.is_empty() && !w.has_abstract() {
-                                writer.remove(id);
-                            } else if since == 0 {
-                                writer.add(id, &w, &full)?;
-                            } else {
-                                writer.put(id, &w, &full)?;
-                            }
-                        }
-                        Ok(())
-                    });
-                    Ok(())
-                })
-                .await?;
-            while let Some(done) = jobs.join_next().await {
-                done.map_err(worker_failed)??;
-            }
+                    jobs.spawn_blocking(move || write_papers(&writer, some, since == 0));
+                }
+                while let Some(done) = jobs.join_next().await {
+                    done.map_err(worker_failed)??;
+                }
+                Ok(())
+            };
+            let since = since.to_string();
+            let (gone, ()) = futures::try_join!(self.db.changed(&since, to), taking)?;
             gone.iter().for_each(|id| writer.remove(*id));
             let mark = serde_json::to_string(&Mark { origin, since: now }).map_err(|e| Error::Index(e.to_string()))?;
             let mut writer = Arc::into_inner(writer).ok_or_else(|| Error::Index("The search index is still being written.".into()))?;
@@ -24472,7 +24500,7 @@ pub mod library {
             let (mut missing, mut why) = (Vec::new(), None);
             for (i, some) in pmids.chunks(1_000).enumerate() {
                 if pmids.len() > 1_000 {
-                    self.inner.tell(&format!(
+                    self.tell(&format!(
                         "Fetching records from PubMed: {} of {}.",
                         text::number(i as i64 * 1_000),
                         text::number(pmids.len() as i64)
@@ -24506,7 +24534,7 @@ pub mod library {
             }
             let pmids: Vec<u32> = need.iter().filter_map(|b| b.1.ids.pmid).collect();
             if need.len() >= 50 && pmids.len() <= 1_000 {
-                self.inner.tell(&format!("Fetching the records of {}.", papers_word(need.len())));
+                self.tell(&format!("Fetching the records of {}.", papers(need.len())));
             }
             let alex: Vec<Id> = need.iter().filter(|b| b.1.ids.pmid.is_none()).filter_map(|b| b.1.ids.openalex.map(Id::OpenAlex)).collect();
             let other: Vec<Id> = need
@@ -24556,7 +24584,7 @@ pub mod library {
         async fn named(&self, name: &str) -> Result<String> {
             if let Ok(p) = self.db.project(name).await {
                 if text::fold(&p.name) != text::fold(name) {
-                    self.inner.tell(&format!("I read \"{name}\" as the project \"{}\".", p.name));
+                    self.tell(&format!("I read \"{name}\" as the project \"{}\".", p.name));
                 }
                 return Ok(format!("project:{}", p.name));
             }
@@ -24570,8 +24598,8 @@ pub mod library {
 
         /// Finds the papers a person means. Understands the numbers of the last list (`3`, `2-5`, `all`), PubMed and
         /// PMC numbers, DOIs, trial numbers and links, and `project:Name`, `included:Name`, `excluded:Name`,
-        /// `maybe:Name`, `waiting:Name`, `conflict:Name`, `tag:Name` and `run:12`. `project:Name` leaves out what was
-        /// excluded. `refs:3` stands for all that paper 3 cites, `citing:3` for all that cite it, as far as the library
+        /// `maybe:Name`, `waiting:Name`, `conflict:Name`, `tag:Name`, `run:12`, and `new:12` for what run 12 found that
+        /// earlier runs of the same search had not. `project:Name` leaves out what was excluded. `refs:3` stands for all that paper 3 cites, `citing:3` for all that cite it, as far as the library
         /// knows. Papers that the library does not have are fetched, unless `project`, for which they are meant, is
         /// private.
         pub async fn pick(&self, words: &[String], project: Option<i32>) -> Result<Vec<i32>> {
@@ -24612,13 +24640,11 @@ pub mod library {
                             }
                             ids.into_iter().collect()
                         }
-                        "run" | "search" => {
-                            let n = name
-                                .trim()
-                                .trim_start_matches('#')
-                                .parse()
-                                .map_err(|_| Error::input(format!("\"{name}\" is not the number of a search.")))?;
-                            self.db.hits(self.db.run(n).await?.id).await?.iter().map(|h| h.id).collect()
+                        "run" | "search" | "new" => {
+                            let (n, only_new) =
+                                run_named(w).ok_or_else(|| Error::input(format!("\"{name}\" is not the number of a search.")))?;
+                            let n = self.db.run(n).await?.id;
+                            if only_new { self.db.news(n).await? } else { self.db.hits(n).await?.iter().map(|h| h.id).collect() }
                         }
                         _ => {
                             let project = self.db.project(name.trim()).await?;
@@ -24627,12 +24653,10 @@ pub mod library {
                             let fits = |v: Verdict| wanted.map_or(v != Verdict::Exclude, |w| v == w);
                             let out = items.iter().filter(|i| wanted.is_none() && !fits(i.verdict())).count();
                             if out > 0 {
-                                self.inner.tell(&format!(
-                                    "Without the {} that you excluded from \"{}\". To see {}: lit list excluded:{}",
-                                    papers_word(out),
-                                    project.name,
-                                    if out == 1 { "it" } else { "them" },
-                                    project.name
+                                self.tell(&format!(
+                                    "Without the {} that you excluded from \"{name}\". To list what was excluded: lit list excluded:{name}",
+                                    papers(out),
+                                    name = project.name
                                 ));
                             }
                             items.iter().filter(|i| fits(i.verdict())).map(|i| i.id).collect()
@@ -24664,7 +24688,7 @@ pub mod library {
                     } else if b > shown.len() {
                         wrong.push(format!(
                             "Your last list has {}, so there is no number {b} in it. For a PubMed number, write pmid:{b}.",
-                            papers_word(shown.len())
+                            papers(shown.len())
                         ));
                     } else {
                         parts.push(Part::Numbers(shown[a - 1..b].to_vec()));
@@ -24698,7 +24722,7 @@ pub mod library {
         }
 
         /// Says what is meant by the words of [`Library::pick`], for messages.
-        pub const GROUPS: [&str; 11] = GROUPS;
+        pub const GROUPS: [&str; 12] = GROUPS;
 
         /// Numbers of these papers in the library. Those it does not have, or has without a record, are fetched, unless
         /// they are for a private project. The second list says what could not be found and why.
@@ -24749,8 +24773,16 @@ pub mod library {
     }
 
     /// Words before a colon that stand for several papers.
-    const GROUPS: [&str; 11] =
-        ["project", "included", "excluded", "maybe", "waiting", "conflict", "tag", "run", "search", "refs", "citing"];
+    const GROUPS: [&str; 12] =
+        ["project", "included", "excluded", "maybe", "waiting", "conflict", "tag", "run", "search", "new", "refs", "citing"];
+
+    /// The run that `run:5` or `new:5` speaks of, and whether only what was new in it is meant.
+    pub fn run_named(word: &str) -> Option<(i32, bool)> {
+        let (kind, n) = word.trim().split_once(':')?;
+        let kind = kind.trim().to_lowercase();
+        matches!(kind.as_str(), "run" | "search" | "new").then_some(())?;
+        Some((n.trim().trim_start_matches('#').parse().ok()?, kind == "new"))
+    }
 
     fn is_group(s: &str) -> bool {
         s.split_once(':').is_some_and(|(k, _)| GROUPS.iter().any(|g| g.eq_ignore_ascii_case(k.trim())))
@@ -24814,7 +24846,8 @@ pub mod library {
     }
 
     /// What one service did with a search.
-    #[derive(Clone, Debug, Default, Serialize)]
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    #[serde(default)]
     pub struct Report {
         /// The service, or "your library".
         pub name: String,
@@ -24883,7 +24916,8 @@ pub mod library {
                 )));
             }
             let (net, query) = (&net, &q);
-            let answers = futures::future::join_all(sources.iter().map(|s| self.ask_one(net, *s, query, ask.order, limit))).await;
+            let asked: Vec<_> = sources.iter().map(|s| self.ask_one(net, *s, query, ask.order, limit)).collect();
+            let answers = futures::future::join_all(asked).await;
             if !answers.is_empty() && answers.iter().all(|a| a.0.error.is_some()) && self.db.stats().await?.papers == 0 {
                 let why: Vec<String> = answers.into_iter().filter_map(|a| a.0.error).collect();
                 return Err(Error::Io(why.join("\n")));
@@ -24935,7 +24969,10 @@ pub mod library {
             let fits: HashSet<i32> =
                 self.inner.index.search(&q.plan().0, Some(Arc::new(all)), Order::Best, 0, hits.len())?.ids.into_iter().collect();
             let mut unconfirmed: Vec<i32> = hits.iter().map(|h| h.id).filter(|i| !fits.contains(i)).collect();
-            let detail = json!({ "ask": ask, "again": again, "read_as": q.canonical(), "notes": notes, "reports": reports, "unconfirmed": unconfirmed.len() });
+            let detail = json!({
+                "ask": ask, "again": again, "read_as": q.canonical(), "notes": notes, "reports": reports, "unconfirmed": unconfirmed.len(),
+                "perhaps": perhaps,
+            });
             let run = Run {
                 kind: RunKind::Search,
                 project: ask.into,
@@ -25043,6 +25080,8 @@ pub mod library {
         pub typed: String,
         /// The papers to start from, in one or several sets. With several, papers linked to most of the sets come first.
         pub sets: Vec<Vec<i32>>,
+        /// What the sets are called, so that the answer can say which of them a paper connects.
+        pub names: Vec<String>,
         pub want: Want,
         pub sources: Vec<Source>,
         /// 1 looks at direct neighbours. Each further round follows the best papers of the one before.
@@ -25067,6 +25106,7 @@ pub mod library {
             Chain {
                 typed: String::new(),
                 sets: Vec::new(),
+                names: Vec::new(),
                 want: Want::BOTH,
                 sources: vec![Source::ICite, Source::OpenAlex, Source::Crossref],
                 rounds: 1,
@@ -25302,7 +25342,7 @@ pub mod library {
                     let fits = |id: i32| due(id, source, false) == want.references && due(id, source, true) == want.citing;
                     let some: Vec<(i32, Ids)> = facts.iter().filter(|f| fits(f.0)).map(|f| (f.0, f.1.ids.clone())).collect();
                     if !some.is_empty() {
-                        self.inner.tell(&format!("Asking {} for the links of {}.", source.name(), papers_word(some.len())));
+                        self.tell(&format!("Asking {} for the links of {}.", source.name(), words::papers(some.len())));
                         jobs.push(self.links_from(net, source, some, want, ask.most));
                     }
                 }
@@ -25495,7 +25535,7 @@ pub mod library {
                 (there, judge) = (there + out, judge.saturating_sub(out));
             }
             if there > 0 {
-                notes.push(format!("{} already in the project and left out here.", are(there)));
+                notes.push(format!("{} already in the project and left out here.", papers_are(there)));
             }
             let total = t.list.len() + there;
             if bare > 0 {
@@ -25524,7 +25564,7 @@ pub mod library {
             }
             let detail = json!({
                 "ask": ask, "filter": filter.as_ref().map(Query::canonical), "total": total, "judged": judge, "matching": matching,
-                "coverage": coverage, "followed": followed.len(), "notes": notes,
+                "coverage": coverage, "followed": followed.len(), "notes": notes, "list": list,
             });
             let hits: Vec<Hit> = list.iter().map(|l| Hit { id: l.id, sources: l.sources, via: l.via() }).collect();
             let mut among: Vec<(i32, i32)> = among.into_iter().collect();
@@ -25595,12 +25635,6 @@ pub mod library {
             "{why}, so nothing was sent and only links that your library already has were used. Add --online to ask the services all the same."
         )
     }
-    fn papers_word(n: usize) -> String {
-        if n == 1 { "1 paper".into() } else { format!("{} papers", text::number(n as i64)) }
-    }
-    fn are(n: usize) -> String {
-        if n == 1 { "1 paper is".into() } else { format!("{} papers are", text::number(n as i64)) }
-    }
     /// Says how many of some papers are known by number only.
     fn no_record(bare: usize, of: &str) -> String {
         let (n, have) = (text::number(bare as i64), if bare == 1 { "has" } else { "have" });
@@ -25610,7 +25644,7 @@ pub mod library {
     // ---- related papers ------------------------------------------------------------------------------
 
     /// A paper related to others by its links or its wording.
-    #[derive(Clone, Debug, Default, PartialEq, Serialize)]
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
     pub struct Relative {
         pub id: i32,
         /// How many of the papers asked about it cites or is cited by.
@@ -25961,8 +25995,8 @@ pub mod library {
             }
 
             let rest = open(&s);
-            let answers = futures::stream::iter(rest.iter().map(|i| net.match_reference(&list[*i]))).buffered(3);
-            let answers: Vec<_> = answers.collect().await;
+            let asked: Vec<_> = rest.iter().map(|i| net.match_reference(&list[*i])).collect();
+            let answers: Vec<_> = futures::stream::iter(asked).buffered(3).collect().await;
             let mut failed: Option<(usize, String)> = None;
             let mut chosen: Vec<(usize, Certainty, Work)> = Vec::new();
             for (i, a) in rest.into_iter().zip(answers) {
@@ -26184,7 +26218,7 @@ pub mod library {
                     continue;
                 }
                 if ids.len() > 1 {
-                    self.inner.tell(&format!("Looking for full text {} of {}.", i + 1, ids.len()));
+                    self.tell(&format!("Looking for full text {} of {}.", i + 1, ids.len()));
                 }
                 let bare = Work { id: Some(*id), ..Default::default() };
                 out.push((
@@ -26394,7 +26428,7 @@ pub mod library {
                     let p = net.crossref_until(&dois).await;
                     elsewhere = self.compare_dois(p.rows).await?;
                     if let Some(e) = p.why {
-                        let n = papers_word(p.silent.len());
+                        let n = papers(p.silent.len());
                         notes.push(format!(
                             "Crossref's present records of {n} could not be fetched, so those in your library were used. {e}"
                         ));
@@ -26598,16 +26632,19 @@ pub mod library {
             if online && bare > 0 {
                 notes.push(format!(
                     "{} could not be matched with certainty to a paper at PubMed or Crossref, so the file's own details were kept.",
-                    papers_word(bare)
+                    papers(bare)
                 ));
             } else if bare > 0 {
                 notes.push(format!(
                     "{} without an identifier. To look for it at PubMed and Crossref, import the file again with --online.",
-                    are(bare)
+                    papers_are(bare)
                 ));
             }
             if !online && numbers > 0 {
-                notes.push(format!("{} known by number only. To fetch the records, import the file again with --online.", are(numbers)));
+                notes.push(format!(
+                    "{} known by number only. To fetch the records, import the file again with --online.",
+                    papers_are(numbers)
+                ));
             }
             let detail = json!({ "file": name, "format": format, "new": new, "skipped": skipped, "notes": notes });
             let hits: Vec<Hit> = ids.iter().map(|i| Hit { id: *i, sources: Source::Import.bit(), via: Vec::new() }).collect();
@@ -26632,14 +26669,120 @@ pub mod library {
             }
             let ask: Search = serde_json::from_value(old.detail.get("ask").cloned().unwrap_or_default())
                 .map_err(|e| Error::Database(format!("Search {first} cannot be read: {e}")))?;
-            let before: HashSet<i32> = self.db.series(first).await?.into_iter().collect();
             let limit = ask.limit.max(500);
             // Working offline, only papers that were loaded since then can be new.
             let sources = if self.net.is_offline() && !self.may_send { Vec::new() } else { ask.sources.clone() };
             let r = self.search_as(&Search { order: Order::Newest, limit, sources, ..ask }, Some(first)).await;
             let found = self.logged(r).await?;
-            let new = found.hits.iter().map(|h| h.id).filter(|i| !before.contains(i)).collect();
+            let new = self.db.news(found.run.id).await?;
             Ok((found, new))
+        }
+    }
+
+    /// Services by the names a person types, separated by commas. "all" stands for all of them, and "library" for none,
+    /// because the library itself is searched in any case.
+    pub fn services(typed: &str, all: &[Source]) -> Result<Vec<Source>> {
+        let mut out = Vec::new();
+        for s in typed.split([',', ';', '+']).map(str::trim).filter(|s| !s.is_empty()) {
+            if ["library", "my library", "mine", "local"].iter().any(|n| s.eq_ignore_ascii_case(n)) {
+                continue;
+            }
+            if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("everywhere") {
+                out.extend(all);
+                continue;
+            }
+            let names = || all.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ");
+            match Source::parse(s) {
+                Some(s) if all.contains(&s) => out.push(s),
+                Some(s) => return Err(Error::input(format!("{} cannot do this. Choose from: {}.", s.name(), names()))),
+                None => {
+                    let k = s.to_lowercase();
+                    return Err(Error::input(
+                        if ["biorxiv", "medrxiv", "preprints", "preprint", "research square"].contains(&k.as_str()) {
+                            "Preprints from bioRxiv, medRxiv and other servers are in Europe PMC. Use: --in europepmc".to_owned()
+                        } else if k.contains("scholar") {
+                            "Google Scholar does not let programs search it. OpenAlex and Semantic Scholar cover much the same ground: --in openalex,semanticscholar".to_owned()
+                        } else {
+                            format!(
+                                "I do not know the service \"{s}\". Choose from: {}, all, or library for your own library alone.",
+                                names()
+                            )
+                        },
+                    ));
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        out.retain(|s| seen.insert(*s));
+        Ok(out)
+    }
+
+    // ---- lists ---------------------------------------------------------------------------------------
+
+    /// One paper of a list.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct Row {
+        /// Its number in the list, from 1.
+        pub nr: usize,
+        pub id: i32,
+        pub standing: Standing,
+        /// `None` when the library knows the paper by number only.
+        pub paper: Option<Work>,
+    }
+
+    impl Row {
+        /// The same for another program, with the reasons why the paper is in the list.
+        pub fn data(&self, why: serde_json::Value) -> serde_json::Value {
+            match &self.paper {
+                Some(w) => json!({ "nr": self.nr, "id": self.id, "standing": self.standing, "more": why, "paper": w }),
+                None => json!({ "nr": self.nr, "id": self.id }),
+            }
+        }
+    }
+
+    impl Library {
+        /// The records of these papers, with what the notices say about them. The first one gets the number `first`.
+        pub async fn rows(&self, ids: &[i32], first: usize) -> Result<Vec<Row>> {
+            let works = self.db.get(ids).await?;
+            let lists = self.db.retractions(&works.iter().map(|w| w.ids.clone()).collect::<Vec<_>>()).await?;
+            let by: HashMap<i32, (Standing, &Work)> =
+                works.iter().zip(&lists).filter_map(|(w, l)| Some((w.id?, (Standing::of(&w.notices, l), w)))).collect();
+            let row = |(nr, id): (usize, &i32)| {
+                let found = by.get(id);
+                Row { nr, id: *id, standing: found.map_or(Standing::NoNotice, |f| f.0), paper: found.map(|f| f.1.clone()) }
+            };
+            Ok((first..).zip(ids).map(row).collect())
+        }
+
+        /// An earlier search, chain or import: how it was done, its papers, and why each of them is in the list.
+        pub async fn list(&self, run: i32, places: bool) -> Result<(Run, Vec<i32>, Reasons)> {
+            let run = self.db.run(run).await?;
+            let hits = self.db.hits(run.id).await?;
+            let part = |k: &str| run.detail.get(k).cloned().unwrap_or_default();
+            // Papers may have got other numbers since.
+            let reasons = match run.kind {
+                RunKind::Search => {
+                    let asked = run.detail.get("reports").and_then(|r| r.as_array()).map_or(0, Vec::len);
+                    Reasons::search(self.db.widened(&run.typed).await?, &hits, asked > 2, places)
+                }
+                RunKind::Chain => {
+                    let mut ask: Chain = serde_json::from_value(part("ask")).unwrap_or_default();
+                    let mut list: Vec<Linked> = serde_json::from_value(part("list")).unwrap_or_default();
+                    let all = list.iter().flat_map(|l| l.via().into_iter().chain([l.id])).chain(ask.sets.iter().flatten().copied());
+                    let now = self.db.moved(all.collect::<HashSet<i32>>()).await?;
+                    chain::renumber(&mut list, &now);
+                    ask.sets.iter_mut().for_each(|s| *s = renumbered(s, &now));
+                    Reasons::chain(&list, &ask)
+                }
+                RunKind::Related => {
+                    let mut list: Vec<Relative> = serde_json::from_value(part("list")).unwrap_or_default();
+                    let now = self.db.moved(list.iter().map(|r| r.id)).await?;
+                    Relative::renumber(&mut list, &now);
+                    Reasons::related(&list, part("of").as_array().map_or(0, Vec::len))
+                }
+                RunKind::Import => Reasons::None,
+            };
+            Ok((run, hits.iter().map(|h| h.id).collect(), reasons))
         }
     }
 
@@ -26683,6 +26826,82 @@ pub mod library {
     }
 
     // ---- loading whole collections -------------------------------------------------------------------
+
+    /// Small collections that every library should have.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum Basic {
+        /// The headings of PubMed. Searches use them to find narrower terms and other names.
+        Mesh,
+        /// Gene symbols with their other names.
+        Genes,
+        /// Journals with their short names.
+        Journals,
+        /// The Retraction Watch list.
+        Retractions,
+    }
+
+    impl Basic {
+        pub const ALL: [Basic; 4] = [Basic::Mesh, Basic::Genes, Basic::Journals, Basic::Retractions];
+
+        pub fn name(self) -> &'static str {
+            match self {
+                Basic::Mesh => "mesh",
+                Basic::Genes => "genes",
+                Basic::Journals => "journals",
+                Basic::Retractions => "retractions",
+            }
+        }
+        /// What a word stands for: one of them, all, or none.
+        pub fn named(word: &str) -> Vec<Basic> {
+            match word.trim().to_lowercase().as_str() {
+                "basics" | "all" | "vocabulary" => Basic::ALL.to_vec(),
+                "mesh" | "headings" => vec![Basic::Mesh],
+                "genes" | "gene" => vec![Basic::Genes],
+                "journals" | "journal" => vec![Basic::Journals],
+                "retractions" | "retraction" | "retractionwatch" | "notices" => vec![Basic::Retractions],
+                _ => Vec::new(),
+            }
+        }
+    }
+
+    impl Library {
+        /// Loads these collections, each from its own source at the same time. Returns how much each holds, with a line
+        /// that says so, and the reasons why others could not be loaded.
+        pub async fn load_basics(&self, which: &[Basic]) -> (Vec<(Basic, usize, String)>, Vec<String>) {
+            let one = async |b: Basic| -> Result<(usize, String)> {
+                let n = |n: usize| text::number(n as i64);
+                const NLM: &str = "Source: U.S. National Library of Medicine.";
+                Ok(match b {
+                    Basic::Mesh => {
+                        let (k, year) = self.load_mesh().await?;
+                        (k, format!("MeSH {year}: {} headings. {NLM}", n(k)))
+                    }
+                    Basic::Genes => {
+                        let k = self.load_genes().await?;
+                        (k, format!("Genes: {}, with their other names. Source: HGNC.", n(k)))
+                    }
+                    Basic::Journals => {
+                        let k = self.load_journals().await?;
+                        (k, format!("Journals: {}. {NLM}", n(k)))
+                    }
+                    Basic::Retractions => {
+                        let k = self.load_retractions().await?;
+                        (k, format!("Notices of retraction, concern and correction: {}. Source: Retraction Watch and Crossref.", n(k)))
+                    }
+                })
+            };
+            let jobs: Vec<_> = which.iter().map(|b| one(*b)).collect();
+            let (mut done, mut failed) = (Vec::new(), Vec::new());
+            for (b, r) in which.iter().zip(futures::future::join_all(jobs).await) {
+                match r {
+                    Ok((n, line)) => done.push((*b, n, line)),
+                    Err(e) => failed.push(format!("Not loaded: {}. {e}", b.name())),
+                }
+            }
+            (done, failed)
+        }
+    }
 
     /// Which PubMed files to take in, and what to keep of them.
     #[derive(Clone, Debug, Default)]
@@ -26788,7 +27007,7 @@ pub mod library {
                 } else {
                     String::new()
                 };
-                self.inner.tell(&format!(
+                self.tell(&format!(
                     "{total} files to fetch, about {} GB.{room} This takes hours. You can stop at any time with Ctrl+C: the same command goes on where it stopped.",
                     (total * 45).div_ceil(1_000)
                 ));
@@ -26831,15 +27050,15 @@ pub mod library {
                         report.kept += kept;
                         report.deleted += deleted;
                         in_a_row = 0;
-                        self.inner.tell(&format!(
+                        self.tell(&format!(
                             "{name}: {} new or changed. {} of {total} files done.",
-                            papers_word(kept),
+                            papers(kept),
                             report.files + report.failed.len()
                         ));
                     }
                     Err(e) => {
                         in_a_row += 1;
-                        self.inner.tell(&format!("{name} failed: {e}"));
+                        self.tell(&format!("{name} failed: {e}"));
                         report.failed.push(format!("{name}: {e}"));
                         if in_a_row >= 5 {
                             report.notes.push("Five files in a row failed, so the rest was left for another time.".to_owned());
@@ -26923,6 +27142,765 @@ pub mod library {
 }
 
 // =====================================================================================================
+// Plain words
+// =====================================================================================================
+
+/// Puts results into plain words. The terminal and the web pages both take them from here, so that they say the same.
+#[cfg(feature = "native")]
+pub mod words {
+    use crate::chain::Linked;
+    use crate::db::{Flow, Hit, Item, Judged, Retraction, Run, RunKind, Stats, Verdict, Vocabulary};
+    use crate::ids::Id;
+    use crate::library::{Chain, Check, Checked, Coverage, Fetched, Imported, ReadText, Relative, Report, Row, Shown, Standing};
+    use crate::model::{Kind, Source, Work};
+    use crate::net::Sent;
+    use crate::query::{Doc, Query};
+    use crate::refs::Certainty;
+    use crate::text::{self, number};
+    use serde::Serialize;
+    use serde_json::{Value, json};
+    use std::collections::{BTreeSet, HashMap};
+    use std::fmt;
+
+    /// A line, and the lines that belong under it. Written out, each step down is moved in by three spaces.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+    pub struct Point {
+        pub text: String,
+        pub under: Vec<Point>,
+    }
+
+    impl Point {
+        pub fn new(text: impl Into<String>) -> Point {
+            Point { text: text.into(), under: Vec::new() }
+        }
+        pub fn with(text: impl Into<String>, under: impl IntoIterator<Item = impl Into<Point>>) -> Point {
+            Point { text: text.into(), under: under.into_iter().map(Into::into).collect() }
+        }
+        fn write(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+            writeln!(f, "{:width$}{}", "", self.text, width = 3 * depth)?;
+            self.under.iter().try_for_each(|p| p.write(f, depth + 1))
+        }
+    }
+
+    impl From<String> for Point {
+        fn from(text: String) -> Point {
+            Point::new(text)
+        }
+    }
+
+    impl fmt::Display for Point {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.write(f, 0)
+        }
+    }
+
+    // ---- advice --------------------------------------------------------------------------------------
+
+    /// Who reads what the library says. Its advice is worded for the terminal, where it names commands.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum Reader {
+        #[default]
+        Terminal,
+        /// A person who looks at a page of the server.
+        Page,
+        /// Another program, or an assistant.
+        Program,
+    }
+
+    /// Advice for the terminal, and what a page and a program are told in its place. What ends in a line break takes the
+    /// rest of the line with it.
+    const ADVICE: [[&str; 3]; 28] = [
+        [
+            "Add --offline to search your library alone, or --online to send",
+            "Untick all services to search your library alone, or tick “Go online” to send",
+            "Name no services to search your library alone, or set \"online\" to true to send",
+        ],
+        ["Add --online to", "Tick “Go online” to", "Set \"online\" to true to"],
+        ["add --online.", "tick “Go online”.", "set \"online\" to true."],
+        ["unless you add --online", "unless you tick “Go online”", "unless \"online\" is set to true"],
+        ["again with --online.", "again with “Go online” ticked.", "again with \"online\" set to true."],
+        ["for example: lit setup --set", "in a terminal: lit setup --set", "in a terminal: lit setup --set"],
+        ["Run: lit ", "In a terminal, run: lit ", "In a terminal, run: lit "],
+        ["Make one with: lit project new\n", "Make one on the page “Projects”.", "Make it first."],
+        ["by its number in your last list, a PubMed number", "by its PubMed number", "by its PubMed number"],
+        ["Use a number from your last list, a PubMed number", "Use a PubMed number", "Use a PubMed number"],
+        [
+            "To search for these words: lit search\n",
+            "To search for these words, use the page “Search”.",
+            "To find these words, use a search.",
+        ],
+        [
+            "To find out: lit chain\n",
+            "To find out, open the page of the paper and follow its citations.",
+            "To find out, follow the citations of that paper.",
+        ],
+        ["To list what was excluded: lit list ", "What was excluded is in the list ", "What was excluded is in "],
+        ["for example: lit search heart failure", "for example: heart failure", "for example: heart failure"],
+        ["Use: --in europepmc", "Tick Europe PMC.", "Name europepmc."],
+        [": --in openalex,semanticscholar", ". Tick these.", ". Name openalex and semanticscholar."],
+        ["use: lit import", "choose the file on the page “Files”.", "import the file."],
+        ["it is with --as.", "it is in the field “Which paper is it?”.", "it is with \"paper\"."],
+        [
+            "add for example: --as 10.1000/182",
+            "fill in “Which paper is it?”, for example 10.1000/182",
+            "give \"paper\", for example 10.1000/182",
+        ],
+        ["Load it with: lit load retractions", "Load it on the page “Status”.", "To load it, in a terminal: lit load retractions"],
+        [
+            "Bring it up to date with: lit load retractions",
+            "Bring it up to date on the page “Status”.",
+            "To bring it up to date, in a terminal: lit load retractions",
+        ],
+        ["none; load them with: lit load\n", "none yet; load them with the button below", "none"],
+        [
+            "To learn it: lit chain, lit fetch, or lit read file.pdf",
+            "To learn it, follow their citations, get their full texts, or read their files in.",
+            "To learn it, follow their citations or get their full texts.",
+        ],
+        ["and type: lit read file.pdf\n", "and read it in on the page “Files”.", "and read it in."],
+        ["Add first: lit add\n", "Put them into the project first.", "Put them into the project first."],
+        [
+            "To change that: lit include\n",
+            "To change that, include them by title and abstract.",
+            "To change that, include them by title and abstract.",
+        ],
+        ["Try: lit fetch, or lit read file.pdf", "Get it, or read a file in.", "Get it, or read a file in."],
+        ["Choose with: lit confirm\n", "Choose below.", "To choose, confirm one of them."],
+    ];
+
+    impl Reader {
+        /// The text as this reader needs it.
+        pub fn hears(self, text: &str) -> String {
+            let mut out = text.to_owned();
+            let mine = match self {
+                Reader::Terminal => return out,
+                Reader::Page => 1,
+                Reader::Program => 2,
+            };
+            for row in ADVICE {
+                let whole = row[0].strip_suffix('\n');
+                let mut from = 0;
+                while let Some(at) = out[from..].find(whole.unwrap_or(row[0])).map(|at| from + at) {
+                    let end = match whole {
+                        Some(_) => out[at..].find('\n').map_or(out.len(), |n| at + n),
+                        None => at + row[0].len(),
+                    };
+                    out.replace_range(at..end, row[mine]);
+                    from = at + row[mine].len();
+                }
+            }
+            out
+        }
+    }
+
+    // ---- small things --------------------------------------------------------------------------------
+
+    /// "1 paper", "2,000 papers".
+    pub fn many(n: impl TryInto<i64> + Copy, one: &str, more: &str) -> String {
+        let is_one = n.try_into().is_ok_and(|n: i64| n == 1);
+        format!("{} {}", number(n), if is_one { one } else { more })
+    }
+
+    pub fn papers(n: impl TryInto<i64> + Copy) -> String {
+        many(n, "paper", "papers")
+    }
+
+    /// "1 paper is", "3 papers are".
+    pub fn papers_are(n: usize) -> String {
+        format!("{} {}", papers(n), if n == 1 { "is" } else { "are" })
+    }
+
+    /// A time as the database writes it, to the minute.
+    pub fn when(at: &str) -> String {
+        format!("{} {} UTC", at.get(..10).unwrap_or(at), at.get(11..16).unwrap_or_default())
+    }
+
+    /// "1-3, 7" for 1, 2, 3 and 7.
+    pub fn ranges(v: &[u32]) -> String {
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < v.len() {
+            let mut j = i;
+            while j + 1 < v.len() && v[j + 1] == v[j] + 1 {
+                j += 1;
+            }
+            out.push(if j > i { format!("{}-{}", v[i], v[j]) } else { v[i].to_string() });
+            i = j + 1;
+        }
+        out.join(", ")
+    }
+
+    pub fn run_name(k: RunKind) -> &'static str {
+        match k {
+            RunKind::Search => "Search",
+            RunKind::Chain => "Chain",
+            RunKind::Related => "Related papers",
+            RunKind::Import => "Import",
+        }
+    }
+
+    // ---- one paper -----------------------------------------------------------------------------------
+
+    /// The title on one line.
+    pub fn title(w: &Work) -> String {
+        plain_title(&w.title)
+    }
+
+    fn plain_title(title: &str) -> String {
+        let t = text::squeeze(&text::strip_markup(title));
+        if t.is_empty() { "(no title known)".into() } else { t }
+    }
+
+    /// The title of a paper, or what else it can be called by.
+    pub fn called(id: i32, title: &str) -> String {
+        if title.trim().is_empty() { Id::of(id).to_string() } else { plain_title(title) }
+    }
+
+    /// What a paper can be called by, for a person to copy.
+    pub fn names(w: &Work) -> String {
+        let list = w.ids.list().into_iter().map(|i| match i {
+            Id::Pmid(n) => format!("PMID {n}"),
+            Id::Doi(d) => format!("doi {d}"),
+            i => i.to_string(),
+        });
+        let v: Vec<String> = list.collect();
+        if v.is_empty() { w.id.map(|i| Id::of(i).to_string()).unwrap_or_default() } else { v.join(", ") }
+    }
+
+    /// What must be said before anything else about a paper.
+    pub fn warning(standing: Standing) -> Option<String> {
+        (standing.is_serious() || standing == Standing::Reinstated).then(|| format!("Warning: {}", standing.name()))
+    }
+
+    /// The lines that describe a paper under its title: who, where and when, and what it is called by.
+    pub fn about(w: &Work) -> Vec<String> {
+        let (by, place) = (w.byline(3), w.citation());
+        let between = match () {
+            () if by.is_empty() || place.is_empty() => "",
+            () if by.ends_with('.') => " ",
+            () => ". ",
+        };
+        let mut facts = vec![names(w)];
+        if w.kind != Kind::Article {
+            facts.push(w.kind.name().to_owned());
+        }
+        if let (Some(n), Some(from)) = (w.cited_by, w.cited_from) {
+            facts.push(format!("cited by {} ({})", number(n), from.name()));
+        }
+        [format!("{by}{between}{place}"), facts.join("; ")].into_iter().filter(|l| !l.trim().is_empty()).collect()
+    }
+
+    /// A paper of a list with what is said about it, and with its abstract if wanted.
+    pub fn row(r: &Row, more: Vec<String>, abstracts: bool) -> Point {
+        let Some(w) = &r.paper else {
+            return Point::with(format!("{}. {}", r.nr, Id::of(r.id)), ["Your library knows it by number only.".to_owned()]);
+        };
+        let mut lines: Vec<String> = warning(r.standing).into_iter().chain(about(w)).chain(more).collect();
+        if abstracts {
+            lines.push(if w.has_abstract() { w.abstract_text().replace('\n', "\n   ") } else { "No abstract.".into() });
+        }
+        Point::with(format!("{}. {}", r.nr, title(w)), lines)
+    }
+
+    pub fn retraction(r: &Retraction) -> String {
+        let day = if r.day.is_known() { r.day.to_string() } else { "no date".into() };
+        let why = if r.reasons.is_empty() { String::new() } else { format!(". Reasons: {}", r.reasons.join("; ")) };
+        let notice = r.notice_doi.as_ref().map(|d| format!(". Notice: https://doi.org/{d}")).unwrap_or_default();
+        format!("{}, {day}{why}{notice} (Retraction Watch)", r.nature)
+    }
+
+    /// What the record of a paper says, each with its name. Empty parts are left out.
+    pub fn facts(x: &Shown) -> Vec<(String, String)> {
+        let w = &x.work;
+        let mut v: Vec<(String, String)> = Vec::new();
+        let mut line = |k: &str, t: String| {
+            if !t.trim().is_empty() {
+                v.push((k.to_owned(), t));
+            }
+        };
+        if x.standing.is_serious() || x.standing == Standing::Reinstated {
+            line("Warning", x.standing.name().to_owned());
+        }
+        x.list.iter().for_each(|r| line("Notice", retraction(r)));
+        line("Original title", w.original_title.clone());
+        line("Authors", w.byline(20));
+        line(if w.journal.title.is_empty() && w.journal.abbrev.is_empty() { "Published" } else { "Published in" }, w.citation());
+        line("Kind", w.kind.name().to_owned());
+        line("Identifiers", names(w));
+        line("Address", w.ids.best().and_then(|i| i.url()).unwrap_or_default());
+        if let (Some(n), Some(from)) = (w.cited_by, w.cited_from) {
+            line("Cited by", format!("{} (counted by {})", papers(n), from.name()));
+        }
+        line(
+            "Links in your library",
+            format!("it cites {}; {} {} it", papers(x.cites), papers(x.cited_by), if x.cited_by == 1 { "cites" } else { "cite" }),
+        );
+        for c in &w.copies {
+            let parts = [c.url.as_str(), &c.version, &c.licence];
+            line("Free copy", parts.iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(", "));
+        }
+        for n in &w.notices {
+            let id = n.id.as_ref().map(|i| i.to_string()).unwrap_or_default();
+            line(n.kind.name(), format!("{} {id} ({})", n.text, n.source.name()));
+        }
+        let mesh = w.mesh.iter().map(|m| if m.major { format!("{} (main subject)", m.name) } else { m.name.clone() });
+        line("MeSH", mesh.collect::<Vec<_>>().join("; "));
+        line("Keywords", w.keywords.join("; "));
+        line("Datasets and records", w.accessions.join(", "));
+        line("Record from", w.sources.iter().map(|s| s.name()).collect::<Vec<_>>().join(", "));
+        v
+    }
+
+    // ---- why a paper is in a list --------------------------------------------------------------------
+
+    /// Why the papers of a list are in it. See [`crate::library::Library::list`].
+    #[derive(Clone, Debug, Default)]
+    pub enum Reasons {
+        /// There is nothing to say.
+        #[default]
+        None,
+        Search {
+            query: Box<Query>,
+            /// Services that found each paper, as [`Source::bit`].
+            from: HashMap<i32, i16>,
+            /// Several services were asked, so each paper says which of them found it.
+            several: bool,
+            /// Say also where in the record the words of the search stand.
+            places: bool,
+        },
+        Chain {
+            list: HashMap<i32, Linked>,
+            /// The papers that the person started from.
+            own: BTreeSet<i32>,
+            /// What the person's sets are called.
+            names: Vec<String>,
+        },
+        Related {
+            list: HashMap<i32, Relative>,
+            /// How many papers were asked about.
+            of: usize,
+        },
+        /// What was decided about the papers of a project.
+        Judged(HashMap<i32, Item>),
+    }
+
+    impl Reasons {
+        pub fn search(query: Query, hits: &[Hit], several: bool, places: bool) -> Reasons {
+            Reasons::Search { query: Box::new(query), from: hits.iter().map(|h| (h.id, h.sources)).collect(), several, places }
+        }
+        pub fn chain(list: &[Linked], ask: &Chain) -> Reasons {
+            Reasons::Chain {
+                list: list.iter().map(|l| (l.id, l.clone())).collect(),
+                own: ask.sets.iter().flatten().copied().collect(),
+                names: ask.names.clone(),
+            }
+        }
+        pub fn related(list: &[Relative], of: usize) -> Reasons {
+            Reasons::Related { list: list.iter().map(|r| (r.id, r.clone())).collect(), of }
+        }
+        pub fn judged(items: &[Item]) -> Reasons {
+            Reasons::Judged(items.iter().filter(|i| i.verdict() != Verdict::Waiting).map(|i| (i.id, i.clone())).collect())
+        }
+
+        /// The reasons for one paper, as lines and as data.
+        pub fn of(&self, w: &Work) -> (Vec<String>, Value) {
+            let Some(id) = w.id else { return Default::default() };
+            match self {
+                Reasons::None => Default::default(),
+                Reasons::Search { query, from, several, places } => {
+                    let from: Vec<&str> = Source::from_bits(from.get(&id).copied().unwrap_or(0)).into_iter().map(|s| s.name()).collect();
+                    let doc = Doc::new(w);
+                    let (whole, found) = (query.matches(&doc), query.locate(&doc));
+                    let mut lines = Vec::new();
+                    if *several {
+                        lines.push(format!("Found in: {}", if from.is_empty() { "your library".to_owned() } else { from.join(", ") }));
+                    }
+                    if !whole {
+                        lines.push("Not confirmed: this record does not hold all you asked for.".to_owned());
+                    }
+                    if *places {
+                        let v: Vec<String> = found
+                            .iter()
+                            .filter(|f| !f.places.is_empty())
+                            .map(|f| format!("\"{}\" in {}", f.wording, f.places.join(", ")))
+                            .collect();
+                        lines.push(if v.is_empty() {
+                            "None of your words stand in this record.".to_owned()
+                        } else {
+                            format!("Where: {}", v.join("; "))
+                        });
+                    }
+                    (lines, json!({ "found_by": from, "confirmed": whole, "words": found }))
+                }
+                Reasons::Chain { list, own, names } => {
+                    let Some(l) = list.get(&id) else { return Default::default() };
+                    let count = |v: &[i32]| v.iter().filter(|i| own.contains(i)).count();
+                    let (out, back) = (count(&l.cites), count(&l.cited_by));
+                    let mut parts = Vec::new();
+                    if out > 0 {
+                        parts.push(format!("cites {} of your {}", out, papers(own.len())));
+                    }
+                    if back > 0 {
+                        parts.push(format!("cited by {} of your {}", back, papers(own.len())));
+                    }
+                    let further = l.cites.len() + l.cited_by.len() - out - back;
+                    if further > 0 {
+                        parts.push(format!("linked to {} found on the way", papers(further)));
+                    }
+                    let mut s = format!("Links: {}", parts.join("; "));
+                    if names.len() > 1 {
+                        let some = names.iter().enumerate().filter(|(i, _)| *i < 64 && l.sets & (1 << i) != 0);
+                        s.push_str(&format!(". Connects: {}", some.map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(" and ")));
+                    }
+                    (vec![s], json!(l))
+                }
+                Reasons::Related { list, of } => {
+                    let Some(r) = list.get(&id) else { return Default::default() };
+                    let mut why = Vec::new();
+                    if r.shared > 0 {
+                        why.push(format!("shares {}", many(r.shared, "reference", "references")));
+                    }
+                    if r.together > 0 {
+                        why.push(format!("cited together by {}", papers(r.together)));
+                    }
+                    if let Some(n) = r.similar {
+                        why.push(format!("number {n} in PubMed's list of similar articles"));
+                    }
+                    if r.linked > 0 && *of > 1 {
+                        why.push(format!("directly linked to {} of the {}", number(r.linked), papers(*of)));
+                    } else if r.linked > 0 {
+                        why.push("linked by a direct citation".to_owned());
+                    }
+                    (vec![format!("Why: {}", why.join("; "))], json!(r))
+                }
+                Reasons::Judged(items) => {
+                    let Some(i) = items.get(&id) else { return Default::default() };
+                    let why = if i.reason.is_empty() { String::new() } else { format!(": {}", i.reason) };
+                    (vec![format!("Judged: {}{why}", i.verdict().name())], json!(i))
+                }
+            }
+        }
+    }
+
+    // ---- what was done -------------------------------------------------------------------------------
+
+    /// What one service did with a search.
+    pub fn report(r: &Report) -> Point {
+        let own = r.name == "your library";
+        let mut s = format!("{}: ", if own { "Your library" } else { &r.name });
+        match (&r.error, r.total) {
+            (Some(e), _) => s.push_str(&format!("no answer. {e}")),
+            (None, total) => {
+                s.push_str(&total.map_or_else(|| "it does not say how many papers it has".to_owned(), papers));
+                if !own {
+                    s.push_str(&format!("; {} read, {} new to your library", number(r.got), number(r.new)));
+                } else if total.is_some_and(|t| t > r.got as u64) {
+                    s.push_str(&format!("; the first {} taken", number(r.got)));
+                }
+                s.push('.');
+            }
+        }
+        Point::with(s, r.notes.iter().cloned())
+    }
+
+    /// Spellings that would find something, each with the word it could stand for.
+    pub fn perhaps(list: &[(String, String)]) -> Option<String> {
+        let v: Vec<String> = list.iter().map(|(a, b)| format!("\"{b}\" for \"{a}\"")).collect();
+        (!v.is_empty()).then(|| format!("Did you mean {}?", v.join(", ")))
+    }
+
+    /// Says how many papers a service delivered that do not hold what was asked for.
+    pub fn unconfirmed(n: usize) -> Option<String> {
+        (n > 0).then(|| {
+            format!(
+                "Not confirmed: {}. The record does not hold all you asked for in its title, abstract, keywords or headings, so a service matched it in its own way, for example in an affiliation or in the full text.",
+                papers(n)
+            )
+        })
+    }
+
+    /// What one service gave for a chain, and what may be missing.
+    pub fn coverage(c: &Coverage) -> Point {
+        let what = if c.citing { "citing papers" } else { "references" };
+        let mut s = format!("{}, {what}: {} links for {} of {}", c.source.name(), number(c.got), number(c.answered), papers(c.wanted));
+        if c.told > c.got && c.notes.is_empty() {
+            s.push_str(&format!("; it says there are {}", number(c.told)));
+        }
+        s.push('.');
+        let likewise = |of: usize| {
+            if of > 1 { format!(" (Likewise for {}.)", many(of - 1, "other paper", "other papers")) } else { String::new() }
+        };
+        Point::with(s, c.notes.iter().map(|(n, of)| format!("{n}{}", likewise(*of))))
+    }
+
+    pub fn imported(r: &Imported) -> Vec<Point> {
+        let first = format!("Read {} from {}, {} new to your library. Import {}.", papers(r.ids.len()), r.format, number(r.new), r.run.id);
+        let notes = r.notes.iter().map(|n| format!("Note: {n}"));
+        std::iter::once(first).chain(notes).chain(r.skipped.iter().map(|k| format!("Not used: {k}"))).map(Point::new).collect()
+    }
+
+    /// What was read from a full text. `name` is what its paper is called.
+    pub fn read(r: &ReadText, name: &str) -> Point {
+        let mut v = vec![format!("The text of {name}, full text {}.", r.document)];
+        let list = r.audit.uses.len();
+        let pages = if r.pages > 0 { format!("{}, ", many(r.pages, "page", "pages")) } else { String::new() };
+        v.push(format!("{pages}{}, {}.", many(r.words, "word", "words"), many(list, "reference", "references")));
+        if list > 0 {
+            let which = |f: &dyn Fn(Option<Certainty>) -> bool| -> Vec<u32> {
+                (1..).zip(&r.cited).filter(|(_, c)| f(c.map(|c| c.1))).map(|c| c.0).collect()
+            };
+            let sure = which(&|c| c.is_some_and(|c| c != Certainty::Probable)).len();
+            let (unsure, open) = (which(&|c| c == Some(Certainty::Probable)), which(&|c| c.is_none()));
+            let mut s = format!("{} matched to a paper", number(sure));
+            if !unsure.is_empty() {
+                s.push_str(&format!("; probably matched, please check: {}", ranges(&unsure)));
+            }
+            if !open.is_empty() {
+                s.push_str(&format!("; not matched: {}", ranges(&open)));
+            }
+            v.push(format!("{s}."));
+            if !r.audit.never_cited.is_empty() {
+                v.push(format!("In the list but not cited in the text: {}.", ranges(&r.audit.never_cited)));
+            }
+            if !r.audit.repeated.is_empty() {
+                let twice: Vec<String> = r.audit.repeated.iter().map(|(a, b)| format!("{a} repeats {b}")).collect();
+                v.push(format!("Listed twice: {}.", twice.join(", ")));
+            }
+        }
+        for (what, sentence) in r.audit.not_in_list.iter().take(10) {
+            v.push(format!("Cited but not in the list: \"{what}\" in: {}", text::shorten(sentence, 160)));
+        }
+        v.extend(r.audit.problems.iter().chain(&r.notes).map(|n| format!("Note: {n}")));
+        Point::with(format!("Read: {}", r.origin), v)
+    }
+
+    /// The licence under which a full text can be used. PubMed Central calls "text mining only" TDM.
+    pub fn licence(name: &str) -> Option<String> {
+        match name {
+            "" => None,
+            n if n.eq_ignore_ascii_case("tdm") => Some("Licence: for reading and text mining only (tdm), not for passing on".to_owned()),
+            n => Some(format!("Licence: {n}")),
+        }
+    }
+
+    /// What became of a request for the full text of paper `id`, which is called `name`.
+    pub fn fetched(id: i32, name: &str, f: &Fetched) -> Point {
+        match f {
+            Fetched::Read(t) => {
+                let mut p = read(t, name);
+                p.under.extend(licence(&t.licence).map(Point::new));
+                p
+            }
+            Fetched::Known(d) => Point::new(format!("{name}: your library has the text already, full text {d}.")),
+            Fetched::NotOpen { why, addresses } => {
+                let try_it =
+                    format!("Perhaps you can open it in your browser. Then save it and type: lit read file.pdf --as {}", Id::of(id));
+                let first = (!addresses.is_empty()).then_some(try_it);
+                Point::with(format!("{name}: {why}"), first.into_iter().chain(addresses.iter().cloned()))
+            }
+            Fetched::Failed(why) => Point::new(format!("{name}: this went wrong, so try again later. {why}")),
+        }
+    }
+
+    /// Whether a check found nothing at all about a paper.
+    pub fn is_clean(p: &Checked) -> bool {
+        p.standing == Standing::NoNotice && p.warnings.is_empty() && p.cites.is_empty()
+    }
+
+    /// What a check can say of all the papers about which it found nothing, and of what they cite.
+    pub fn rest(c: &Check) -> Vec<String> {
+        let mut out = Vec::new();
+        let fine = c.papers.iter().filter(|p| is_clean(p)).count();
+        if fine > 0 {
+            let which = if fine == c.papers.len() { papers(fine) } else { format!("the other {}", papers(fine)) };
+            out.push(format!("No notice is known on this date for {which}."));
+        }
+        let cited: usize = c.papers.iter().map(|p| p.cited).sum();
+        out.push(if cited > 0 {
+            format!("{} cited by them {} checked as well.", papers(cited), if cited == 1 { "was" } else { "were" })
+        } else {
+            "What they cite is not known, so it was not checked. To learn it: lit chain, lit fetch, or lit read file.pdf".to_owned()
+        });
+        out
+    }
+
+    /// What a check brought to light about paper number `nr`.
+    pub fn checked(nr: usize, p: &Checked) -> Point {
+        let mut v: Vec<Point> = Vec::new();
+        if p.standing != Standing::NoNotice {
+            v.push(Point::new(p.standing.name()));
+        }
+        v.extend(p.list.iter().map(|r| Point::new(retraction(r))));
+        for n in &p.notices {
+            let id = n.id.as_ref().and_then(Id::url).unwrap_or_default();
+            v.push(Point::new(format!("{}: {} {id} ({})", n.kind.name(), n.text, n.source.name())));
+        }
+        v.extend(p.warnings.iter().cloned().map(Point::new));
+        for f in &p.cites {
+            let mut why = vec![f.standing.name().to_owned()];
+            why.extend(f.list.iter().map(retraction));
+            why.extend(f.sentences.iter().map(|q| format!("Cited in: {}", text::shorten(q, 300))));
+            v.push(Point::with(format!("It cites a paper with a notice: {}", called(f.id, &f.title)), why));
+        }
+        Point { text: format!("{nr}. {}", called(p.id, &p.title)), under: v }
+    }
+
+    /// What came of putting `of` papers into a project, `n` of which were new to it.
+    pub fn added(n: usize, of: usize, project: &str) -> String {
+        let more = match of.saturating_sub(n) {
+            0 => String::new(),
+            1 => " 1 was there already.".to_owned(),
+            k => format!(" {} were there already.", number(k)),
+        };
+        format!("Added {} to \"{project}\".{more}", papers(n))
+    }
+
+    /// What came of judging `of` papers of a project.
+    pub fn judged(j: &Judged, of: usize, verdict: Verdict, full_text: bool, project: &str) -> Vec<String> {
+        let by = if full_text { " by the full text" } else { "" };
+        let mut out = vec![match verdict {
+            Verdict::Waiting => format!("Your judgement of {}{by} in \"{project}\" was taken back.", papers(j.papers as i64)),
+            v => format!("Judged {}{by} in \"{project}\": {}.", papers(j.papers as i64), v.name()),
+        }];
+        if (j.papers as usize) < of {
+            out.push(format!("{} not in the project. Add first: lit add … to {project}", papers_are(of - j.papers as usize)));
+        }
+        if j.passed > 0 {
+            let n = papers(j.passed as i64);
+            out.push(format!("You had not judged title and abstract of {n}, so that is now \"include\" as well."));
+        }
+        if !j.excluded.is_empty() {
+            let which: Vec<String> = j.excluded.iter().take(20).map(|i| Id::of(*i).to_string()).collect();
+            out.push(format!(
+                "{} excluded by title and abstract, so the judgement of the full text does not count. To change that: lit include {} in {project}",
+                papers_are(j.excluded.len()),
+                which.join(" "),
+            ));
+        }
+        out
+    }
+
+    /// The numbers of a review, from the first search to the papers that are included.
+    pub fn flow(f: &Flow) -> Vec<Point> {
+        let counts = |m: &std::collections::BTreeMap<String, i64>| {
+            m.iter().map(|(k, n)| format!("{k} {}", number(*n))).collect::<Vec<_>>().join(", ")
+        };
+        let mut out = vec![
+            Point::new(format!("Searches and chains: {}, which found {}.", f.runs.len(), many(f.found, "record", "records"))),
+            Point::new(format!("Papers, each counted once: {}.", number(f.papers))),
+        ];
+        if !f.abstracts.is_empty() {
+            out.push(Point::new(format!("Title and abstract: {}.", counts(&f.abstracts))));
+        }
+        if f.full_text.keys().any(|k| k != Verdict::Waiting.name()) {
+            let why = f.reasons.iter().map(|(r, n)| format!("Excluded, {r}: {}", number(*n)));
+            out.push(Point::with(format!("Full text: {}.", counts(&f.full_text)), why));
+        }
+        out
+    }
+
+    /// An earlier search, chain or import in one line.
+    pub fn past(r: &Run) -> String {
+        format!("{} {}: {} ({}, found {})", run_name(r.kind), r.id, r.typed, when(&r.at), number(r.found))
+    }
+
+    /// One request that was sent, cut to `longest` letters.
+    pub fn sent(r: &Sent, longest: usize) -> String {
+        let long = r.request.chars().count() > longest;
+        let what = if long { format!("{}…", r.request.chars().take(longest).collect::<String>()) } else { r.request.clone() };
+        let answer = r.status.map_or("none".to_owned(), |s| s.to_string());
+        format!("{} {}: {what} (answer {answer}, {} bytes)", when(&r.at), r.host, number(r.bytes))
+    }
+
+    /// What the library holds.
+    pub fn status(st: &Stats, v: &Vocabulary) -> Vec<Point> {
+        let none = |n: i64, what: &str| if n == 0 { format!("none; load them with: lit load {what}") } else { number(n) };
+        let mut out = vec![
+            Point::with(
+                format!("Papers: {}", number(st.papers)),
+                [
+                    format!("with abstract: {}", number(st.with_abstract)),
+                    format!("with known references: {}", number(st.with_references)),
+                    format!("with full text: {}", number(st.full_texts)),
+                    format!("retracted: {}", number(st.retracted)),
+                ],
+            ),
+            Point::new(format!("Projects: {}. Searches and chains: {}.", number(st.projects), number(st.runs))),
+        ];
+        if let Some(f) = &st.pubmed_file {
+            out.push(Point::new(format!("PubMed files loaded: {}, the newest is {f}.", number(st.pubmed_files))));
+        }
+        let year = if v.mesh_year.is_empty() { String::new() } else { format!(" of {}", v.mesh_year) };
+        let day = st.notices_day.as_deref().map(|d| format!(" (list of {d})")).unwrap_or_default();
+        out.extend(
+            [
+                format!("MeSH headings{year}: {}", none(v.headings, "mesh")),
+                format!("Genes: {}", none(v.genes, "genes")),
+                format!("Journals: {}", none(v.journals, "journals")),
+                format!("Notices of retraction and concern{day}: {}", none(st.notices, "retractions")),
+                format!("Concept sets: {}", number(v.concepts)),
+                format!("Size of the database: {} MB", number(st.size / 1_000_000)),
+            ]
+            .map(Point::new),
+        );
+        out
+    }
+
+    /// Where the data come from. The U.S. National Library of Medicine asks for the address to be shown.
+    pub const SOURCE: &str = "PubMed and MeSH data come from the U.S. National Library of Medicine; its terms: https://www.ncbi.nlm.nih.gov/About/disclaimer.html";
+
+    /// How an earlier search, chain or import was done, from what was written down about it.
+    pub fn run(r: &Run) -> Vec<Point> {
+        let mut out = vec![
+            Point::new(format!("{} {}, {} by {}", run_name(r.kind), r.id, when(&r.at), r.who)),
+            Point::new(format!("Typed: {}", r.typed)),
+            Point::new(format!("Found: {}", papers(r.found))),
+        ];
+        if let Some(q) = r.detail.get("read_as").and_then(Value::as_str) {
+            out.push(Point::new(format!("Read as: {q}")));
+        }
+        let list = |k: &str| r.detail.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+        for x in list("reports") {
+            let get = |k: &str| x.get(k).and_then(Value::as_str).unwrap_or_default();
+            let total = x.get("total").and_then(Value::as_u64).map_or("no count given".to_owned(), papers);
+            let mut v = vec![format!("Sent: {}", get("sent"))];
+            for (k, name) in [("understood", "Understood as"), ("error", "No answer"), ("version", "State of its data")] {
+                if !get(k).is_empty() {
+                    v.push(format!("{name}: {}", get(k)));
+                }
+            }
+            v.extend(x.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
+            out.push(Point::with(format!("{}: {total}", get("name")), v));
+        }
+        let count = |k: &str| r.detail.get(k).and_then(Value::as_u64);
+        if let (Some(judged), Some(total)) = (count("judged"), count("total")) {
+            out.push(Point::new(format!("Judged by their records: {} of {}", number(judged), papers(total))));
+        }
+        let ask = r.detail.get("ask").and_then(|a| serde_json::from_value::<Chain>(a.clone()).ok());
+        if let Some(a) = ask.filter(|_| r.kind == RunKind::Chain) {
+            if let Some(m) = count("matching") {
+                out.push(Point::new(format!("Of these match \"{}\": {}", a.filter, papers(m))));
+            }
+            let way = match (a.want.references, a.want.citing) {
+                (true, false) => "only what they cite",
+                (false, true) => "only what cites them",
+                _ => "what they cite and what cites them",
+            };
+            let rounds = if a.rounds > 1 {
+                format!("{} rounds, each following the best {} of the one before", a.rounds, a.follow)
+            } else {
+                "1 round".to_owned()
+            };
+            out.push(Point::new(format!("Followed: {way}; {rounds}; the best {} kept", number(a.limit))));
+        }
+        let covered = r.detail.get("coverage").and_then(|c| serde_json::from_value::<Vec<Coverage>>(c.clone()).ok());
+        out.extend(covered.iter().flatten().map(coverage));
+        out.extend(list("notes").iter().filter_map(Value::as_str).map(|n| Point::new(format!("Note: {n}"))));
+        out
+    }
+}
+
+// =====================================================================================================
 // Command line
 // =====================================================================================================
 
@@ -26934,14 +27912,12 @@ pub mod cli {
     use crate::db::{Concept, Project, RunKind, Stage, Verdict};
     use crate::export::Format;
     use crate::ids::Id;
-    use crate::library::{
-        self, Chain, Checked, Config, Coverage, Fetched, Library, LoadPubMed, ReadText, Report, SETTINGS, Search, Standing, Tell,
-        is_pointer,
-    };
+    use crate::library::{self, Chain, Config, Fetched, Library, LoadPubMed, ReadText, SETTINGS, Search, Tell, is_pointer, services};
     use crate::model::{Part, Source, Work};
     use crate::net::{Net, Want};
-    use crate::query::{Doc, Order, Query};
+    use crate::query::Order;
     use crate::text::number;
+    use crate::words::{self, Point, Reasons, many, names, papers, run_name, title, when};
     use clap::{Args, Parser, Subcommand};
     use serde_json::{Value, json};
     use std::collections::{BTreeSet, HashMap, HashSet};
@@ -27569,43 +28545,6 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         }
     }
 
-    fn services(typed: &str, all: &[Source]) -> Result<Vec<Source>> {
-        let mut out = Vec::new();
-        for s in typed.split([',', ';', '+']).map(str::trim).filter(|s| !s.is_empty()) {
-            if ["library", "my library", "mine", "local"].iter().any(|n| s.eq_ignore_ascii_case(n)) {
-                // The library is searched in any case.
-                continue;
-            }
-            if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("everywhere") {
-                out.extend(all);
-                continue;
-            }
-            let names = || all.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ");
-            match Source::parse(s) {
-                Some(s) if all.contains(&s) => out.push(s),
-                Some(s) => return Err(Error::input(format!("{} cannot do this. Choose from: {}.", s.name(), names()))),
-                None => {
-                    let k = s.to_lowercase();
-                    return Err(Error::input(
-                        if ["biorxiv", "medrxiv", "preprints", "preprint", "research square"].contains(&k.as_str()) {
-                            "Preprints from bioRxiv, medRxiv and other servers are in Europe PMC. Use: --in europepmc".to_owned()
-                        } else if k.contains("scholar") {
-                            "Google Scholar does not let programs search it. OpenAlex and Semantic Scholar cover much the same ground: --in openalex,semanticscholar".to_owned()
-                        } else {
-                            format!(
-                                "I do not know the service \"{s}\". Choose from: {}, all, or library for your own library alone.",
-                                names()
-                            )
-                        },
-                    ));
-                }
-            }
-        }
-        let mut seen = HashSet::new();
-        out.retain(|s| seen.insert(*s));
-        Ok(out)
-    }
-
     // ---- writing -------------------------------------------------------------------------------------
 
     /// What a command has to say: to a person, and to a program.
@@ -27649,116 +28588,6 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
     fn say(text: impl Into<String>) -> Answer {
         let text = text.into();
         Answer { json: json!({ "message": text.trim_end() }), text }
-    }
-
-    fn many(n: impl TryInto<i64> + Copy, one: &str, more: &str) -> String {
-        let is_one = n.try_into().is_ok_and(|n: i64| n == 1);
-        format!("{} {}", number(n), if is_one { one } else { more })
-    }
-    fn papers(n: impl TryInto<i64> + Copy) -> String {
-        many(n, "paper", "papers")
-    }
-    fn when(at: &str) -> String {
-        format!("{} {} UTC", at.get(..10).unwrap_or(at), at.get(11..16).unwrap_or_default())
-    }
-
-    /// Title as plain text on one line.
-    fn title(w: &Work) -> String {
-        let t = text::squeeze(&text::strip_markup(&w.title));
-        if t.is_empty() { "(no title known)".into() } else { t }
-    }
-
-    /// What a paper can be called by, for a person to copy.
-    fn names(w: &Work) -> String {
-        let list = w.ids.list().into_iter().map(|i| match i {
-            Id::Pmid(n) => format!("PMID {n}"),
-            Id::Doi(d) => format!("doi {d}"),
-            i => i.to_string(),
-        });
-        let v: Vec<String> = list.collect();
-        if v.is_empty() { w.id.map(|i| Id::of(i).to_string()).unwrap_or_default() } else { v.join(", ") }
-    }
-
-    /// The lines that describe a paper in a list.
-    fn entry(nr: usize, w: &Work, standing: Standing, more: &[String], abstracts: bool) -> String {
-        let mut s = format!("{nr}. {}\n", title(w));
-        let mut line = |t: String| {
-            if !t.trim().is_empty() {
-                put!(s, "   {t}");
-            }
-        };
-        if standing.is_serious() || standing == Standing::Reinstated {
-            line(format!("Warning: {}", standing.name()));
-        }
-        let (by, place) = (w.byline(3), w.citation());
-        line(format!(
-            "{by}{}{place}",
-            if by.is_empty() || place.is_empty() {
-                ""
-            } else if by.ends_with('.') {
-                " "
-            } else {
-                ". "
-            }
-        ));
-        let mut facts = vec![names(w)];
-        if !matches!(w.kind, crate::model::Kind::Article) {
-            facts.push(w.kind.name().to_owned());
-        }
-        if let (Some(n), Some(from)) = (w.cited_by, w.cited_from) {
-            facts.push(format!("cited by {} ({})", number(n), from.name()));
-        }
-        line(facts.join("; "));
-        more.iter().for_each(|m| line(m.clone()));
-        if abstracts {
-            line(if w.has_abstract() { w.abstract_text().replace('\n', "\n   ") } else { "No abstract.".into() });
-        }
-        s
-    }
-
-    fn report(r: &Report) -> String {
-        let mut s = format!("{}: ", if r.name == "your library" { "Your library" } else { &r.name });
-        match (&r.error, r.total) {
-            (Some(e), _) => {
-                put!(s, "no answer. {e}");
-            }
-            (None, total) => {
-                let has = total.map_or_else(
-                    || "it does not say how many papers it has".to_owned(),
-                    |t| if t == 1 { "1 paper".into() } else { format!("{} papers", number(t as i64)) },
-                );
-                let _ = write!(s, "{has}");
-                if r.name != "your library" {
-                    let _ = write!(s, "; {} read, {} new to your library", number(r.got), number(r.new));
-                } else if total.is_some_and(|t| t > r.got as u64) {
-                    let _ = write!(s, "; the first {} taken", number(r.got));
-                }
-                s.push_str(".\n");
-            }
-        }
-        for n in &r.notes {
-            put!(s, "   {n}");
-        }
-        s
-    }
-
-    /// What each service gave for a chain, and what may be missing.
-    fn covered(s: &mut String, all: &[Coverage]) {
-        for c in all {
-            let what = if c.citing { "citing papers" } else { "references" };
-            let _ = write!(s, "{}, {what}: {} links for {} of {}", c.source.name(), number(c.got), number(c.answered), papers(c.wanted));
-            if c.told > c.got && c.notes.is_empty() {
-                let _ = write!(s, "; it says there are {}", number(c.told));
-            }
-            s.push_str(".\n");
-            for (n, of) in &c.notes {
-                put!(
-                    s,
-                    "   {n}{}",
-                    if *of > 1 { format!(" (Likewise for {}.)", many(*of - 1, "other paper", "other papers")) } else { String::new() }
-                );
-            }
-        }
     }
 
     fn notes(s: &mut String, notes: &[String]) {
@@ -28035,34 +28864,20 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             Ok((self.pick(&which, Some(project.id)).await?, project))
         }
 
-        /// Part of a list of papers, as text and as data. `more` adds lines to a paper. From now on, numbers stand for the
+        /// Part of a list of papers, as text and as data, with the reasons for each. From now on, numbers stand for the
         /// papers of this list.
-        async fn page(&self, ids: &[i32], view: &View, more: impl Fn(&Work) -> (Vec<String>, Value)) -> Result<(String, Vec<Value>)> {
+        async fn page(&self, ids: &[i32], view: &View, why: &Reasons) -> Result<(String, Vec<Value>)> {
             self.lib.db.set_shown(ids).await?;
             let from = view.from.max(1) - 1;
             let some: Vec<i32> = ids.iter().copied().skip(from).take(if view.show == 0 { usize::MAX } else { view.show }).collect();
-            let works = self.lib.db.get(&some).await?;
-            let by: HashMap<i32, &Work> = works.iter().filter_map(|w| Some((w.id?, w))).collect();
-            let known: Vec<crate::ids::Ids> = works.iter().map(|w| w.ids.clone()).collect();
-            let lists = self.lib.db.retractions(&known).await?;
-            let standing: HashMap<i32, Standing> =
-                works.iter().zip(&lists).filter_map(|(w, l)| Some((w.id?, Standing::of(&w.notices, l)))).collect();
-            let (mut text, mut data) = (String::new(), Vec::new());
-            for (i, id) in some.iter().enumerate() {
-                let nr = from + i + 1;
-                match by.get(id) {
-                    Some(w) => {
-                        let (lines, extra) = more(w);
-                        text.push_str(&entry(nr, w, standing[id], &lines, view.abstracts));
-                        data.push(json!({ "nr": nr, "id": id, "standing": standing[id], "more": extra, "paper": w }));
-                    }
-                    None => {
-                        put!(text, "{nr}. {}\n   Your library knows it by number only.", Id::of(*id));
-                        data.push(json!({ "nr": nr, "id": id }));
-                    }
-                }
+            let (mut text, mut data, mut bare) = (String::new(), Vec::new(), false);
+            for r in self.lib.rows(&some, from + 1).await? {
+                let (lines, more) = r.paper.as_ref().map(|w| why.of(w)).unwrap_or_default();
+                bare |= r.paper.is_none();
+                text.push_str(&words::row(&r, lines, view.abstracts).to_string());
+                data.push(r.data(more));
             }
-            if works.len() < some.len() {
+            if bare {
                 text.push_str("\nTo fetch the records of papers known by number only: lit list --online\n");
             }
             let next = from + some.len() + 1;
@@ -28091,34 +28906,16 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
 
             let mut s = String::new();
             notes(&mut s, &found.notes);
-            found.reports.iter().for_each(|r| s.push_str(&report(r)));
+            found.reports.iter().for_each(|r| s.push_str(&words::report(r).to_string()));
             let ids: Vec<i32> = found.hits.iter().map(|h| h.id).collect();
-            if !found.perhaps.is_empty() {
-                let list: Vec<String> = found.perhaps.iter().map(|(a, b)| format!("\"{b}\" for \"{a}\"")).collect();
-                put!(s, "Did you mean {}?", list.join(", "));
-            }
-            s.push_str(&unconfirmed(&found));
+            words::perhaps(&found.perhaps).into_iter().chain(words::unconfirmed(found.unconfirmed.len())).for_each(|l| put!(s, "{l}"));
             if ids.is_empty() {
                 s.push_str("Nothing was found.\n");
             } else {
                 put!(s, "\n{}, search {}:\n", papers(ids.len()), found.run.id);
             }
-            let from: HashMap<i32, i16> = found.hits.iter().map(|h| (h.id, h.sources)).collect();
-            let several = found.reports.len() > 2;
-            let (list, data) = self
-                .page(&ids, &a.view, |w| {
-                    let from = Source::from_bits(w.id.and_then(|i| from.get(&i)).copied().unwrap_or(0));
-                    let names: Vec<&str> = from.iter().map(|s| s.name()).collect();
-                    let (mut lines, places) = where_found(&found.query, w, a.places);
-                    if several {
-                        lines.insert(
-                            0,
-                            format!("Found in: {}", if names.is_empty() { "your library".to_owned() } else { names.join(", ") }),
-                        );
-                    }
-                    (lines, json!({ "found_by": names, "places": places }))
-                })
-                .await?;
+            let why = Reasons::search(found.query.clone(), &found.hits, found.reports.len() > 2, a.places);
+            let (list, data) = self.page(&ids, &a.view, &why).await?;
             s.push_str(&list);
             Ok(Answer { json: json!({ "search": found, "papers": data }), text: s })
         }
@@ -28168,13 +28965,14 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             };
             let (found, new) = self.lib.again(run).await?;
             let mut s = String::new();
-            found.reports.iter().for_each(|r| s.push_str(&report(r)));
+            found.reports.iter().for_each(|r| s.push_str(&words::report(r).to_string()));
             put!(s, "\nNew since the earlier runs of \"{}\": {}.\n", found.run.typed, papers(new.len()));
             if new.is_empty() {
                 put!(s, "Your last list stays as it was. All that this search finds: lit list run:{}", found.run.id);
                 return Ok(Answer { json: json!({ "search": found, "new": [] }), text: s });
             }
-            let (list, data) = self.page(&new, view, |w| where_found(&found.query, w, false)).await?;
+            let why = Reasons::search(found.query.clone(), &found.hits, found.reports.len() > 2, false);
+            let (list, data) = self.page(&new, view, &why).await?;
             s.push_str(&list);
             Ok(Answer { json: json!({ "search": found, "new": data }), text: s })
         }
@@ -28184,13 +28982,13 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let (groups, single): (Vec<String>, Vec<String>) =
                 library::rejoin(&a.papers).into_iter().partition(|w| Id::parse(w).is_none() && w.contains(':'));
             let mut sets = Vec::new();
-            let mut labels = groups.clone();
+            let mut names = groups.clone();
             for g in &groups {
                 sets.push(self.pick(std::slice::from_ref(g), into).await?);
             }
             if !single.is_empty() {
                 sets.push(self.pick(&single, into).await?);
-                labels.push("the papers named one by one".to_owned());
+                names.push("the papers named one by one".to_owned());
             }
             let sources = match &a.services {
                 Some(s) => services(s, &Net::LINKING)?,
@@ -28199,6 +28997,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let ask = Chain {
                 typed: a.papers.join(" "),
                 sets,
+                names,
                 want: Want { references: !a.forward, citing: !a.back },
                 sources,
                 rounds: a.rounds,
@@ -28215,7 +29014,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             if let Some(m) = r.matching {
                 put!(s, "{} of the {} compared match \"{}\".", number(m), number(r.judged), a.only);
             }
-            covered(&mut s, &r.coverage);
+            r.coverage.iter().for_each(|c| s.push_str(&words::coverage(c).to_string()));
             if r.coverage.iter().any(|c| c.notes.iter().any(|n| n.0.contains("the newest"))) {
                 s.push_str("To read more of the long lists, add for example: --most 5000\n");
             }
@@ -28226,14 +29025,8 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             if !r.list.is_empty() {
                 put!(s, "\nThe {} most promising, chain {}:\n", number(r.list.len()), r.run.id);
             }
-            let by: HashMap<i32, &crate::chain::Linked> = r.list.iter().map(|l| (l.id, l)).collect();
             let ids: Vec<i32> = r.list.iter().map(|l| l.id).collect();
-            let (list, data) = self
-                .page(&ids, &a.view, |w| {
-                    let Some(l) = w.id.and_then(|i| by.get(&i)) else { return Default::default() };
-                    (vec![linked(l, &own, &labels)], json!(l))
-                })
-                .await?;
+            let (list, data) = self.page(&ids, &a.view, &Reasons::chain(&r.list, &ask)).await?;
             s.push_str(&list);
             Ok(Answer { json: json!({ "chain": r, "papers": data }), text: s })
         }
@@ -28246,35 +29039,26 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let mut s = String::new();
             notes(&mut s, &r.notes);
             put!(s, "{} related to {}, list {}:\n", papers(r.list.len()), papers(of.len()), r.run.id);
-            let by: HashMap<i32, &crate::library::Relative> = r.list.iter().map(|l| (l.id, l)).collect();
             let ids: Vec<i32> = r.list.iter().map(|l| l.id).collect();
-            let (list, data) = self
-                .page(&ids, view, |w| {
-                    let Some(l) = w.id.and_then(|i| by.get(&i)) else { return Default::default() };
-                    let mut why = Vec::new();
-                    if l.shared > 0 {
-                        why.push(format!("shares {}", many(l.shared, "reference", "references")));
-                    }
-                    if l.together > 0 {
-                        why.push(format!("cited together by {}", papers(l.together)));
-                    }
-                    if let Some(n) = l.similar {
-                        why.push(format!("number {n} in PubMed's list of similar articles"));
-                    }
-                    if l.linked > 0 && of.len() > 1 {
-                        why.push(format!("directly linked to {} of the {}", number(l.linked), papers(of.len())));
-                    } else if l.linked > 0 {
-                        why.push("linked by a direct citation".to_owned());
-                    }
-                    (vec![format!("Why: {}", why.join("; "))], json!(l))
-                })
-                .await?;
+            let (list, data) = self.page(&ids, view, &Reasons::related(&r.list, of.len())).await?;
             s.push_str(&list);
             Ok(Answer { json: json!({ "related": r, "papers": data }), text: s })
         }
 
         async fn list(&self, words: &[String], view: &View) -> Result<Answer> {
-            let mut ids = if words.is_empty() { self.lib.db.shown().await? } else { self.pick(words, None).await? };
+            // An earlier search or chain still knows why it found each paper.
+            let run = match words {
+                [one] => library::run_named(one),
+                _ => None,
+            };
+            let (mut ids, why) = match run {
+                Some((n, only_new)) => {
+                    let (_, all, why) = self.lib.list(n, false).await?;
+                    (if only_new { self.lib.db.news(n).await? } else { all }, why)
+                }
+                None if words.is_empty() => (self.lib.db.shown().await?, Reasons::None),
+                None => (self.pick(words, None).await?, Reasons::None),
+            };
             if ids.is_empty() {
                 return Ok(say("Your last list is empty. Start with a search, for example: lit heart failure\n"));
             }
@@ -28285,7 +29069,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 notes(&mut s, &self.lib.complete(&mut some).await?.1);
                 ids = self.lib.db.current(&ids).await?;
             }
-            let (list, data) = self.page(&ids, view, |_| Default::default()).await?;
+            let (list, data) = self.page(&ids, view, &why).await?;
             Ok(Answer { json: json!({ "total": ids.len(), "papers": data }), text: format!("{s}{}:\n\n{list}", papers(ids.len())) })
         }
 
@@ -28407,41 +29191,12 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
 
         /// What was read from a full text, in a few lines.
         async fn text_report(&self, r: &ReadText) -> Result<String> {
-            let mut s = format!("Read: {}\n", r.origin);
-            put!(s, "   The text of {}, full text {}.", self.called(r.work).await?, r.document);
-            let list = r.audit.uses.len();
-            let pages = if r.pages > 0 { format!("{}, ", many(r.pages, "page", "pages")) } else { String::new() };
-            put!(s, "   {pages}{}, {}.", many(r.words, "word", "words"), many(list, "reference", "references"));
-            let numbers = |v: &mut dyn Iterator<Item = u32>| ranges(&v.collect::<Vec<_>>());
-            if list > 0 {
-                let cited = |sure: bool| r.cited.iter().flatten().filter(|c| (c.1 != crate::refs::Certainty::Probable) == sure).count();
-                let _ = write!(s, "   {} matched to a paper", number(cited(true)));
-                if cited(false) > 0 {
-                    let which =
-                        &mut (1..).zip(&r.cited).filter(|(_, c)| c.is_some_and(|c| c.1 == crate::refs::Certainty::Probable)).map(|c| c.0);
-                    let _ = write!(s, "; probably matched, please check: {}", numbers(which));
-                }
-                let open: Vec<u32> = (1..).zip(&r.cited).filter(|(_, c)| c.is_none()).map(|c| c.0).collect();
-                if !open.is_empty() {
-                    let _ = write!(s, "; not matched: {}", ranges(&open));
-                }
-                s.push_str(".\n");
-                if !r.audit.never_cited.is_empty() {
-                    put!(s, "   In the list but not cited in the text: {}.", ranges(&r.audit.never_cited));
-                }
-                if !r.audit.repeated.is_empty() {
-                    let v: Vec<String> = r.audit.repeated.iter().map(|(a, b)| format!("{a} repeats {b}")).collect();
-                    put!(s, "   Listed twice: {}.", v.join(", "));
-                }
-            }
-            for (what, sentence) in r.audit.not_in_list.iter().take(10) {
-                put!(s, "   Cited but not in the list: \"{what}\" in: {}", text::shorten(sentence, 160));
-            }
+            let mut s = words::read(r, &self.called(r.work).await?).to_string();
+            words::licence(&r.licence).into_iter().for_each(|l| put!(s, "   {l}"));
             for (nr, works) in &r.unsure {
                 put!(s, "   Reference {nr} fits several papers. Choose with: lit confirm {} {nr} <paper>", r.document);
                 works.iter().for_each(|w| put!(s, "      {} {}", title(w), names(w)));
             }
-            r.audit.problems.iter().chain(&r.notes).for_each(|n| put!(s, "   Note: {n}"));
             Ok(s)
         }
 
@@ -28451,31 +29206,8 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let mut s = String::new();
             for (id, f) in &r {
                 match f {
-                    Fetched::Read(t) => {
-                        s.push_str(&self.text_report(t).await?);
-                        if t.licence.eq_ignore_ascii_case("tdm") {
-                            s.push_str("   Licence: for reading and text mining only (tdm), not for passing on\n");
-                        } else if !t.licence.is_empty() {
-                            put!(s, "   Licence: {}", t.licence);
-                        }
-                    }
-                    Fetched::Known(d) => {
-                        put!(s, "{}: your library has the text already, full text {d}.", self.called(*id).await?);
-                    }
-                    Fetched::NotOpen { why, addresses } => {
-                        put!(s, "{}: {why}", self.called(*id).await?);
-                        if !addresses.is_empty() {
-                            put!(
-                                s,
-                                "   Perhaps you can open it in your browser. Then save it and type: lit read file.pdf --as {}",
-                                Id::of(*id)
-                            );
-                        }
-                        addresses.iter().for_each(|a| put!(s, "   {a}"));
-                    }
-                    Fetched::Failed(why) => {
-                        put!(s, "{}: this went wrong, so try again later. {why}", self.called(*id).await?);
-                    }
+                    Fetched::Read(t) => s.push_str(&self.text_report(t).await?),
+                    _ => s.push_str(&words::fetched(*id, &self.called(*id).await?, f).to_string()),
                 }
             }
             Ok(Answer { json: json!(r), text: s })
@@ -28502,7 +29234,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                         v
                     } else {
                         let r = self.lib.import(&bytes, &name, None, self.online).await?;
-                        s.push_str(&imported(&r));
+                        words::imported(&r).iter().for_each(|p| s.push_str(&p.to_string()));
                         r.ids
                     }
                 }
@@ -28512,24 +29244,10 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             if let Some(d) = &c.list_day {
                 put!(s, "Checked against the Retraction Watch list of {d}.");
             }
-            let clean = |p: &&Checked| p.standing == Standing::NoNotice && p.warnings.is_empty() && p.cites.is_empty();
-            let fine = c.papers.iter().filter(clean).count();
-            for (i, p) in c.papers.iter().enumerate().filter(|(_, p)| !clean(p)) {
-                s.push_str(&checked(i + 1, p));
+            for (i, p) in c.papers.iter().enumerate().filter(|(_, p)| !words::is_clean(p)) {
+                put!(s, "\n{}", words::checked(i + 1, p).to_string().trim_end());
             }
-            let cited: usize = c.papers.iter().map(|p| p.cited).sum();
-            if fine > 0 {
-                put!(
-                    s,
-                    "\nNo notice is known on this date for {}.",
-                    if fine == c.papers.len() { papers(fine) } else { format!("the other {}", papers(fine)) }
-                );
-            }
-            if cited > 0 {
-                put!(s, "{} cited by them {} checked as well.", papers(cited), if cited == 1 { "was" } else { "were" });
-            } else {
-                s.push_str("What they cite is not known, so it was not checked. To learn it: lit chain, lit fetch, or lit read file.pdf\n");
-            }
+            put!(s, "\n{}", words::rest(&c).join("\n"));
             Ok(Answer { json: json!(c), text: s })
         }
 
@@ -28622,35 +29340,13 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             if !p.about.is_empty() {
                 put!(s, "{}", p.about);
             }
-            let counts = |m: &std::collections::BTreeMap<String, i64>| {
-                m.iter().map(|(k, n)| format!("{k} {}", number(*n))).collect::<Vec<_>>().join(", ")
-            };
-            put!(s, "Searches and chains: {}, which found {}.", flow.runs.len(), many(flow.found, "record", "records"));
-            put!(s, "Papers, each counted once: {}.", number(flow.papers));
-            if !flow.abstracts.is_empty() {
-                put!(s, "Title and abstract: {}.", counts(&flow.abstracts));
-            }
-            if flow.full_text.keys().any(|k| k != Verdict::Waiting.name()) {
-                put!(s, "Full text: {}.", counts(&flow.full_text));
-                flow.reasons.iter().for_each(|(r, n)| put!(s, "   Excluded, {r}: {}", number(*n)));
-            }
-            for r in &flow.runs {
-                put!(s, "{} {}: {} ({}, found {})", run_name(r.kind), r.id, r.typed, when(&r.at), number(r.found));
-            }
+            words::flow(&flow).iter().for_each(|p| s.push_str(&p.to_string()));
+            flow.runs.iter().for_each(|r| put!(s, "{}", words::past(r)));
             let ids: Vec<i32> = items.iter().map(|i| i.id).collect();
-            let by: HashMap<i32, &crate::db::Item> = items.iter().map(|i| (i.id, i)).collect();
             let mut data = Vec::new();
             if !ids.is_empty() {
                 s.push('\n');
-                let (list, d) = self
-                    .page(&ids, view, |w| {
-                        let Some(i) = w.id.and_then(|i| by.get(&i)).filter(|i| i.verdict() != Verdict::Waiting) else {
-                            return Default::default();
-                        };
-                        let why = if i.reason.is_empty() { String::new() } else { format!(": {}", i.reason) };
-                        (vec![format!("Judged: {}{why}", i.verdict().name())], json!(i))
-                    })
-                    .await?;
+                let (list, d) = self.page(&ids, view, &Reasons::judged(&items)).await?;
                 s.push_str(&list);
                 data = d;
             }
@@ -28660,48 +29356,19 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         async fn add(&self, words: &[String]) -> Result<Answer> {
             let (ids, p) = self.papers_of(words, &["to", "into", "in"]).await?;
             let n = self.lib.db.add_items(p.id, &ids).await? as usize;
-            let there = ids.len() - n;
-            let more = if there > 0 {
-                format!(" {} there already.", if there == 1 { "1 was".into() } else { format!("{there} were") })
-            } else {
-                String::new()
-            };
-            Ok(say(format!("Added {} to \"{}\".{more}\n", papers(n), p.name)))
+            Ok(say(format!("{}\n", words::added(n, ids.len(), &p.name))))
         }
 
         async fn judge(&self, a: JudgeArgs, v: Verdict) -> Result<Answer> {
             let (ids, p) = self.papers_of(&a.words, &["in", "from", "to"]).await?;
             let stage = if a.full_text { Stage::FullText } else { Stage::Abstract };
             let j = self.lib.db.decide(p.id, &ids, stage, v, &a.why, a.settle).await?;
-            let n = j.papers;
-            let of = if a.full_text { " by the full text" } else { "" };
-            let how = [(a.full_text, " --full-text"), (a.settle, " --settle")].into_iter().filter(|h| h.0).map(|h| h.1).collect::<String>();
-            let mut s = match v {
-                Verdict::Waiting => format!("Your judgement of {}{of} in \"{}\" was taken back.\n", papers(n as i64), p.name),
-                _ => format!(
-                    "Judged {}{of} in \"{}\": {}. To undo: lit undecide {}{how}\n",
-                    papers(n as i64),
-                    p.name,
-                    v.name(),
-                    a.words.join(" ")
-                ),
-            };
-            if (n as usize) < ids.len() {
-                put!(s, "{} not in the project. Add first: lit add … to {}", are(ids.len() - n as usize), p.name);
+            let mut lines = words::judged(&j, ids.len(), v, a.full_text, &p.name);
+            if v != Verdict::Waiting {
+                let how = [(a.full_text, " --full-text"), (a.settle, " --settle")].into_iter().filter(|h| h.0).map(|h| h.1);
+                lines[0].push_str(&format!(" To undo: lit undecide {}{}", a.words.join(" "), how.collect::<String>()));
             }
-            if j.passed > 0 {
-                put!(s, "You had not judged title and abstract of {}, so that is now \"include\" as well.", papers(j.passed as i64));
-            }
-            if !j.excluded.is_empty() {
-                let which: Vec<String> = j.excluded.iter().take(20).map(|i| Id::of(*i).to_string()).collect();
-                put!(
-                    s,
-                    "{} excluded by title and abstract, so the judgement of the full text does not count. To change that: lit include {} in {}",
-                    are(j.excluded.len()),
-                    which.join(" "),
-                    p.name
-                );
-            }
+            let s = format!("{}\n", lines.join("\n"));
             Ok(Answer { json: json!(j), text: s })
         }
 
@@ -28814,9 +29481,9 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let mut passed: Vec<bool> = Vec::new();
             'papers: while at < open.len() {
                 let id = open[at];
-                let work = db.get(&[id]).await?.into_iter().next().unwrap_or_default();
-                let standing = Standing::of(&work.notices, &db.retractions(std::slice::from_ref(&work.ids)).await?.concat());
-                show(&format!("\n{}\n", entry(at + 1, &work, standing, &[], true)))?;
+                for r in self.lib.rows(&[id], at + 1).await? {
+                    show(&format!("\n{}\n", words::row(&r, Vec::new(), true)))?;
+                }
                 loop {
                     let Some(line) = ask(&format!("{} of {}. Your judgement: ", at + 1, open.len()))? else { break 'papers };
                     let (word, why) = line.split_once(' ').unwrap_or((&line, ""));
@@ -28874,7 +29541,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 let r = async { self.lib.import(&read_file(&f).await?, &name, into, self.online).await };
                 match r.await {
                     Ok(r) => {
-                        s.push_str(&imported(&r));
+                        words::imported(&r).iter().for_each(|p| s.push_str(&p.to_string()));
                         ids.extend(r.ids.iter().copied());
                         data.push(json!(r));
                     }
@@ -28918,65 +29585,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         async fn history(&self, run: Option<i32>, project: Option<String>, show: i64) -> Result<Answer> {
             if let Some(n) = run {
                 let r = self.lib.db.run(n).await?;
-                let mut s = format!(
-                    "{} {}, {} by {}\nTyped: {}\nFound: {}\n",
-                    run_name(r.kind),
-                    r.id,
-                    when(&r.at),
-                    r.who,
-                    r.typed,
-                    papers(r.found)
-                );
-                if let Some(q) = r.detail.get("read_as").and_then(Value::as_str) {
-                    put!(s, "Read as: {q}");
-                }
-                for x in r.detail.get("reports").and_then(Value::as_array).into_iter().flatten() {
-                    let get = |k: &str| x.get(k).and_then(Value::as_str).unwrap_or_default();
-                    let total = x.get("total").and_then(Value::as_u64).map_or("no count given".to_owned(), |n| papers(n as i64));
-                    put!(s, "{}: {total}", get("name"));
-                    put!(s, "   Sent: {}", get("sent"));
-                    if !get("understood").is_empty() {
-                        put!(s, "   Understood as: {}", get("understood"));
-                    }
-                    for k in ["error", "version"] {
-                        if !get(k).is_empty() {
-                            put!(s, "   {}: {}", if k == "error" { "No answer" } else { "State of its data" }, get(k));
-                        }
-                    }
-                    x.get("notes")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .for_each(|n| put!(s, "   {n}"));
-                }
-                let count = |k: &str| r.detail.get(k).and_then(Value::as_u64);
-                if let (Some(judged), Some(total)) = (count("judged"), count("total")) {
-                    put!(s, "Judged by their records: {} of {}", number(judged), papers(total));
-                }
-                let ask =
-                    r.detail.get("ask").and_then(|a| serde_json::from_value::<Chain>(a.clone()).ok()).filter(|_| r.kind == RunKind::Chain);
-                if let Some(a) = &ask {
-                    if let Some(m) = count("matching") {
-                        put!(s, "Of these match \"{}\": {}", a.filter, papers(m));
-                    }
-                    let way = match (a.want.references, a.want.citing) {
-                        (true, false) => "only what they cite",
-                        (false, true) => "only what cites them",
-                        _ => "what they cite and what cites them",
-                    };
-                    let rounds = if a.rounds > 1 {
-                        format!("{} rounds, each following the best {} of the one before", a.rounds, a.follow)
-                    } else {
-                        "1 round".to_owned()
-                    };
-                    put!(s, "Followed: {way}; {rounds}; the best {} kept", number(a.limit));
-                }
-                if let Some(all) = r.detail.get("coverage").and_then(|c| serde_json::from_value::<Vec<Coverage>>(c.clone()).ok()) {
-                    covered(&mut s, &all);
-                }
-                let all: Vec<String> = r.detail.get("notes").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-                notes(&mut s, &all);
+                let mut s: String = words::run(&r).iter().map(Point::to_string).collect();
                 put!(s, "List its papers with: lit list run:{n}");
                 return Ok(Answer { json: json!(r), text: s });
             }
@@ -28993,20 +29602,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
 
         async fn sent(&self, show: i64) -> Result<Answer> {
             let rows = self.lib.db.sent(show.max(1)).await?;
-            let mut s: String = rows
-                .iter()
-                .map(|r| {
-                    let long = r.request.chars().count() > 400;
-                    let what = if long { format!("{}…", r.request.chars().take(400).collect::<String>()) } else { r.request.clone() };
-                    format!(
-                        "{} {}: {what} (answer {}, {} bytes)\n",
-                        when(&r.at),
-                        r.host,
-                        r.status.map_or("none".to_owned(), |s| s.to_string()),
-                        number(r.bytes)
-                    )
-                })
-                .collect();
+            let mut s: String = rows.iter().map(|r| format!("{}\n", words::sent(r, 400))).collect();
             if rows.is_empty() {
                 s.push_str("Nothing has been sent yet.\n");
             } else if rows.iter().any(|r| r.request.chars().count() > 400) {
@@ -29022,54 +29618,19 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             if what != "pubmed" && !ask.from.is_empty() {
                 return Err(Error::input("Only PubMed can be loaded from files, for example: lit load pubmed pubmed26n1776.xml.gz"));
             }
-            let wants = |names: &[&str]| matches!(what.as_str(), "basics" | "all" | "vocabulary") || names.contains(&what.as_str());
-            let mut known = false;
-            let mut wrong = Vec::new();
-            // They come from different places, so none has to wait for another, and one that fails does not stop the rest.
-            let (mesh, genes, journals, notices) = futures::join!(
-                async { if wants(&["mesh", "headings"]) { Some(l.load_mesh().await) } else { None } },
-                async { if wants(&["genes", "gene"]) { Some(l.load_genes().await) } else { None } },
-                async { if wants(&["journals", "journal"]) { Some(l.load_journals().await) } else { None } },
-                async { if wants(&["retractions", "retraction", "retractionwatch"]) { Some(l.load_retractions().await) } else { None } },
-            );
-            let mut done = |name: &str, r: Option<Result<(usize, String)>>| match r {
-                None => {}
-                Some(Ok((n, line))) => {
-                    known = true;
+            let basics = library::Basic::named(&what);
+            if !basics.is_empty() {
+                let (done, failed) = l.load_basics(&basics).await;
+                for (b, n, line) in done {
                     put!(s, "{line}");
-                    data.insert(name.to_lowercase(), json!(n));
+                    data.insert(b.name().to_owned(), json!(n));
                 }
-                Some(Err(e)) => {
-                    known = true;
-                    wrong.push(format!("{name} could not be loaded. {e}"));
+                if !failed.is_empty() {
+                    return Err(Error::Io(format!("{s}{}\nEverything else is kept. Try again later.", failed.join("\n"))));
                 }
-            };
-            done(
-                "MeSH",
-                mesh.map(|r| {
-                    r.map(|(n, year)| {
-                        (n, format!("MeSH {year}: {}. Source: U.S. National Library of Medicine.", many(n, "heading", "headings")))
-                    })
-                }),
-            );
-            done("Genes", genes.map(|r| r.map(|n| (n, format!("Genes: {}, with their other names. Source: HGNC.", number(n))))));
-            done(
-                "Journals",
-                journals.map(|r| r.map(|n| (n, format!("Journals: {}. Source: U.S. National Library of Medicine.", number(n))))),
-            );
-            done(
-                "Notices",
-                notices.map(|r| {
-                    r.map(|n| {
-                        (n, format!("Notices of retraction, concern and correction: {}. Source: Retraction Watch and Crossref.", number(n)))
-                    })
-                }),
-            );
-            if !wrong.is_empty() {
-                return Err(Error::Io(format!("{s}{}\nEverything else is kept. Try again later.", wrong.join("\n"))));
+                return Ok(Answer { json: Value::Object(data), text: s });
             }
             if what == "pubmed" {
-                known = true;
                 let r = l.load_pubmed(&ask).await?;
                 put!(s, "PubMed: {} read, {} loaded before.", many(r.files, "file", "files"), number(r.skipped));
                 put!(
@@ -29087,34 +29648,14 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 let synced = l.sync().await?;
                 notes(&mut s, &synced.note.into_iter().collect::<Vec<_>>());
                 data.insert("pubmed".into(), json!(r));
+                return Ok(Answer { json: Value::Object(data), text: s });
             }
-            if !known {
-                return Err(Error::input(format!("I cannot load \"{what}\". Choose from: {}.", LOADS.join(", "))));
-            }
-            Ok(Answer { json: Value::Object(data), text: s })
+            Err(Error::input(format!("I cannot load \"{what}\". Choose from: {}.", LOADS.join(", "))))
         }
 
         async fn status(&self) -> Result<Answer> {
             let (st, v) = (self.lib.db.stats().await?, self.lib.db.vocabulary().await?);
-            let none = |n: i64, what: &str| if n == 0 { format!("none; load them with: lit load {what}") } else { number(n) };
-            let mut s = String::new();
-            put!(s, "Papers: {}", number(st.papers));
-            put!(s, "   with abstract: {}", number(st.with_abstract));
-            put!(s, "   with known references: {}", number(st.with_references));
-            put!(s, "   with full text: {}", number(st.full_texts));
-            put!(s, "   retracted: {}", number(st.retracted));
-            put!(s, "Projects: {}. Searches and chains: {}.", number(st.projects), number(st.runs));
-            if let Some(f) = &st.pubmed_file {
-                put!(s, "PubMed files loaded: {}, the newest is {f}.", number(st.pubmed_files));
-            }
-            let year = if v.mesh_year.is_empty() { String::new() } else { format!(" of {}", v.mesh_year) };
-            put!(s, "MeSH headings{year}: {}", none(v.headings, "mesh"));
-            put!(s, "Genes: {}", none(v.genes, "genes"));
-            put!(s, "Journals: {}", none(v.journals, "journals"));
-            let day = st.notices_day.as_deref().map(|d| format!(" (list of {d})")).unwrap_or_default();
-            put!(s, "Notices of retraction and concern{day}: {}", none(st.notices, "retractions"));
-            put!(s, "Concept sets: {}", number(v.concepts));
-            put!(s, "Size of the database: {} MB", number(st.size / 1_000_000));
+            let mut s: String = words::status(&st, &v).iter().map(Point::to_string).collect();
             if let Some(f) = self.lib.index_folder() {
                 put!(s, "Search index: {}", f.display());
             }
@@ -29127,7 +29668,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             } else {
                 "Online: your searches and chains are sent to the services you choose. \"lit sent\" lists every request.\n"
             });
-            s.push_str("PubMed and MeSH data come from the U.S. National Library of Medicine; its terms: https://www.ncbi.nlm.nih.gov/About/disclaimer.html\n");
+            put!(s, "{}", words::SOURCE);
             Ok(Answer {
                 json: json!({ "library": st, "vocabulary": v, "index": self.lib.index_folder(), "offline": self.lib.net.is_offline() }),
                 text: s,
@@ -29138,167 +29679,15 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
     fn are_left(n: usize) -> String {
         if n == 1 { "1 is".into() } else { format!("{} are", number(n)) }
     }
-    fn are(n: usize) -> String {
-        if n == 1 { "1 paper is".into() } else { format!("{} papers are", number(n)) }
-    }
-
-    fn run_name(k: RunKind) -> &'static str {
-        match k {
-            RunKind::Search => "Search",
-            RunKind::Chain => "Chain",
-            RunKind::Related => "Related papers",
-            RunKind::Import => "Import",
-        }
-    }
-
-    /// "1-3, 7" for 1, 2, 3 and 7.
-    fn ranges(v: &[u32]) -> String {
-        let mut out: Vec<String> = Vec::new();
-        let mut i = 0;
-        while i < v.len() {
-            let mut j = i;
-            while j + 1 < v.len() && v[j + 1] == v[j] + 1 {
-                j += 1;
-            }
-            out.push(if j > i { format!("{}-{}", v[i], v[j]) } else { v[i].to_string() });
-            i = j + 1;
-        }
-        out.join(", ")
-    }
-
-    /// Says whether a record holds what was asked for, and with `tell` also where the words of the search stand in it.
-    fn where_found(q: &Query, w: &Work, tell: bool) -> (Vec<String>, Value) {
-        let doc = Doc::new(w);
-        let (found, whole) = (q.locate(&doc), q.matches(&doc));
-        let mut lines = Vec::new();
-        if !whole {
-            lines.push("Not confirmed: this record does not hold all you asked for.".to_owned());
-        }
-        if tell {
-            let v: Vec<String> =
-                found.iter().filter(|f| !f.places.is_empty()).map(|f| format!("\"{}\" in {}", f.wording, f.places.join(", "))).collect();
-            lines.push(if v.is_empty() {
-                "None of your words stand in this record.".to_owned()
-            } else {
-                format!("Where: {}", v.join("; "))
-            });
-        }
-        (lines, json!({ "confirmed": whole, "words": found }))
-    }
-
-    /// Says how many papers a service delivered that do not hold what was asked for.
-    fn unconfirmed(found: &library::Found) -> String {
-        match found.unconfirmed.len() {
-            0 => String::new(),
-            n => format!(
-                "Not confirmed: {}. The record does not hold all you asked for in its title, abstract, keywords or headings, so a service matched it in its own way, for example in an affiliation or in the full text.\n",
-                papers(n)
-            ),
-        }
-    }
-
-    /// "Cites 2 of yours; cited by 1 of yours."
-    fn linked(l: &crate::chain::Linked, own: &BTreeSet<i32>, labels: &[String]) -> String {
-        let count = |v: &[i32]| v.iter().filter(|i| own.contains(i)).count();
-        let (out, back) = (count(&l.cites), count(&l.cited_by));
-        let mut parts = Vec::new();
-        if out > 0 {
-            parts.push(format!("cites {} of your {}", out, papers(own.len())));
-        }
-        if back > 0 {
-            parts.push(format!("cited by {} of your {}", back, papers(own.len())));
-        }
-        let further = l.cites.len() + l.cited_by.len() - out - back;
-        if further > 0 {
-            parts.push(format!("linked to {} found on the way", papers(further)));
-        }
-        let mut s = format!("Links: {}", parts.join("; "));
-        if labels.len() > 1 {
-            let names: Vec<&str> = labels.iter().enumerate().filter(|(i, _)| l.sets & (1 << i) != 0).map(|(_, n)| n.as_str()).collect();
-            let _ = write!(s, ". Connects: {}", names.join(" and "));
-        }
-        s
-    }
-
-    fn imported(r: &crate::library::Imported) -> String {
-        let mut s =
-            format!("Read {} from {}, {} new to your library. Import {}.\n", papers(r.ids.len()), r.format, number(r.new), r.run.id);
-        notes(&mut s, &r.notes);
-        for k in &r.skipped {
-            put!(s, "Not used: {k}");
-        }
-        s
-    }
-
-    fn retraction_line(r: &crate::net::Retraction) -> String {
-        let day = if r.day.is_known() { r.day.to_string() } else { "no date".into() };
-        let why = if r.reasons.is_empty() { String::new() } else { format!(". Reasons: {}", r.reasons.join("; ")) };
-        let notice = r.notice_doi.as_ref().map(|d| format!(". Notice: https://doi.org/{d}")).unwrap_or_default();
-        format!("{}, {day}{why}{notice} (Retraction Watch)", r.nature)
-    }
-
-    fn checked(nr: usize, p: &Checked) -> String {
-        let name = if p.title.is_empty() { Id::of(p.id).to_string() } else { text::squeeze(&text::strip_markup(&p.title)) };
-        let mut s = format!("\n{nr}. {name}\n");
-        if p.standing != Standing::NoNotice {
-            put!(s, "   {}", p.standing.name());
-        }
-        p.list.iter().for_each(|r| put!(s, "   {}", retraction_line(r)));
-        for n in &p.notices {
-            let id = n.id.as_ref().and_then(Id::url).unwrap_or_default();
-            put!(s, "   {}: {} {id} ({})", n.kind.name(), n.text, n.source.name());
-        }
-        p.warnings.iter().for_each(|w| put!(s, "   {w}"));
-        for f in &p.cites {
-            let name = if f.title.is_empty() { Id::of(f.id).to_string() } else { text::squeeze(&text::strip_markup(&f.title)) };
-            put!(s, "   It cites a paper with a notice: {name}\n      {}", f.standing.name());
-            f.list.iter().for_each(|r| put!(s, "      {}", retraction_line(r)));
-            f.sentences.iter().for_each(|q| put!(s, "      Cited in: {}", text::shorten(q, 300)));
-        }
-        s
-    }
-
     /// Everything about one paper.
     fn details(x: &crate::library::Shown) -> String {
-        let w = &x.work;
-        let mut s = format!("{}\n", title(w));
+        let mut s = format!("{}\n", title(&x.work));
         let mut line = |k: &str, v: String| {
             if !v.trim().is_empty() {
-                put!(s, "{k}{}{v}", if k.is_empty() { "" } else { ": " });
+                put!(s, "{k}: {v}");
             }
         };
-        if x.standing.is_serious() || x.standing == Standing::Reinstated {
-            line("Warning", x.standing.name().to_owned());
-        }
-        x.list.iter().for_each(|r| line("Notice", retraction_line(r)));
-        line("Original title", w.original_title.clone());
-        line("Authors", w.byline(20));
-        line(if w.journal.title.is_empty() && w.journal.abbrev.is_empty() { "Published" } else { "Published in" }, w.citation());
-        line("Kind", w.kind.name().to_owned());
-        line("Identifiers", names(w));
-        line("Address", w.ids.best().and_then(|i| i.url()).unwrap_or_default());
-        if let (Some(n), Some(from)) = (w.cited_by, w.cited_from) {
-            line("Cited by", format!("{} (counted by {})", papers(n), from.name()));
-        }
-        line(
-            "Links in your library",
-            format!("it cites {}; {} {} it", papers(x.cites), papers(x.cited_by), if x.cited_by == 1 { "cites" } else { "cite" }),
-        );
-        for c in &w.copies {
-            line(
-                "Free copy",
-                [c.url.as_str(), &c.version, &c.licence].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(", "),
-            );
-        }
-        for n in &w.notices {
-            let id = n.id.as_ref().map(|i| i.to_string()).unwrap_or_default();
-            line(n.kind.name(), format!("{} {id} ({})", n.text, n.source.name()));
-        }
-        let mesh: Vec<String> =
-            w.mesh.iter().map(|m| if m.major { format!("{} (main subject)", m.name) } else { m.name.clone() }).collect();
-        line("MeSH", mesh.join("; "));
-        line("Keywords", w.keywords.join("; "));
-        line("Datasets and records", w.accessions.join(", "));
+        words::facts(x).into_iter().for_each(|(k, v)| line(&k, v));
         line("Tags", x.tags.join(", "));
         for p in &x.projects {
             let why = if p.reason.is_empty() { String::new() } else { format!(", {}", p.reason) };
@@ -29321,9 +29710,8 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             .collect();
         found.iter().take(5).for_each(|f| line("Found by", f.clone()));
         line("Found by", if found.len() > 5 { format!("{} more", number(found.len() - 5)) } else { String::new() });
-        line("Record from", w.sources.iter().map(|s| s.name()).collect::<Vec<_>>().join(", "));
-        if w.has_abstract() {
-            line("", format!("\n{}", w.abstract_text()));
+        if x.work.has_abstract() {
+            put!(s, "\n{}", x.work.abstract_text());
         }
         s
     }

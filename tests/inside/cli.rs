@@ -117,7 +117,7 @@ fn papers_and_names_are_told_apart() {
 #[test]
 fn numbers_are_easy_to_read() {
     assert_eq!([0, 7, 999, 1_000, 1_234_567].map(number), ["0", "7", "999", "1,000", "1,234,567"]);
-    assert_eq!(ranges(&[1, 2, 3, 7, 9, 10]), "1-3, 7, 9-10");
+    assert_eq!(words::ranges(&[1, 2, 3, 7, 9, 10]), "1-3, 7, 9-10");
     assert_eq!((papers(1), papers(2)), ("1 paper".into(), "2 papers".into()));
 }
 
