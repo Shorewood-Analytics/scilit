@@ -511,13 +511,29 @@ fn make_private(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Finds a work in the library: by one of its identifiers, or else by the rule that also joins
-/// records within a run (same title, same first author, a year apart at most, no identifier
-/// that differs, and a preprint is not its article).
-fn known(tx: &rusqlite::Transaction<'_>, work: &Work) -> Result<Option<i64>> {
+/// The work as the library keeps it.
+fn kept(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<Option<Work>> {
+    let found: Option<String> = tx
+        .query_row("SELECT json FROM works WHERE id = ?1", params![id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(failed("read"))?;
+    found
+        .map(|j| serde_json::from_str(&j).map_err(|e| Error::store("read", e)))
+        .transpose()
+}
+
+/// Finds a work in the library. First by its identifiers: every work that one of them points to
+/// and that no other identifier says is a different work (the chapters of a book share its ISBN),
+/// the oldest first. Or else by the rule that also joins records within a run: same title, same
+/// first author, a year apart at most, no identifier that differs, and a preprint is not its
+/// article.
+fn known(tx: &rusqlite::Transaction<'_>, work: &Work) -> Result<Vec<i64>> {
     let read = failed("read");
+    let mut by_key: Vec<i64> = Vec::new();
     for key in work.ids.keys() {
-        let by_key: Option<i64> = tx
+        let id: Option<i64> = tx
             .query_row(
                 "SELECT work FROM work_ids WHERE key = ?1",
                 params![key],
@@ -525,16 +541,22 @@ fn known(tx: &rusqlite::Transaction<'_>, work: &Work) -> Result<Option<i64>> {
             )
             .optional()
             .map_err(&read)?;
-        if by_key.is_some() {
-            return Ok(by_key);
+        if let Some(id) = id.filter(|id| !by_key.contains(id))
+            && kept(tx, id)?.is_some_and(|k| !k.ids.conflicts(&work.ids))
+        {
+            by_key.push(id);
         }
+    }
+    if !by_key.is_empty() {
+        by_key.sort_unstable();
+        return Ok(by_key);
     }
     let title_key = text::title_key(&work.title);
     if title_key.is_empty() || work.authors.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut rows = tx
-        .prepare("SELECT id, json FROM works WHERE title_key = ?1 AND first_family = ?2 AND year BETWEEN ?3 AND ?4")
+        .prepare("SELECT id, json FROM works WHERE title_key = ?1 AND first_family = ?2 AND year BETWEEN ?3 AND ?4 ORDER BY id")
         .map_err(&read)?;
     let year = work.year.unwrap_or(i32::MIN + 1);
     let mut rows = rows
@@ -545,10 +567,55 @@ fn known(tx: &rusqlite::Transaction<'_>, work: &Work) -> Result<Option<i64>> {
         let kept: Work = serde_json::from_str(&r.get::<_, String>(1).map_err(&read)?)
             .map_err(|e| Error::store("read", e))?;
         if !kept.ids.conflicts(&work.ids) && preprint(&kept) == preprint(work) {
-            return Ok(Some(r.get(0).map_err(&read)?));
+            return Ok(vec![r.get(0).map_err(&read)?]);
         }
     }
-    Ok(None)
+    Ok(Vec::new())
+}
+
+/// Makes two works of the library one: everything kept about `from` goes to `into`, and `from`
+/// is taken out. Runs that listed `from` now list `into`.
+///
+/// Every table that points to a work has its rows moved here. A test holds the list of those
+/// tables against the tables themselves, so that one added later is not forgotten.
+fn absorb(tx: &rusqlite::Transaction<'_>, from: i64, into: i64) -> Result<()> {
+    let write = failed("written");
+    let both = params![from, into];
+    // The same answer of the same service about the same record is kept once: the later one.
+    tx.execute(
+        "INSERT INTO records (work, source, source_key, json, fetched_at) \
+         SELECT ?2, source, source_key, json, fetched_at FROM records WHERE work = ?1 \
+         ON CONFLICT (work, source, source_key) DO UPDATE SET json = excluded.json, fetched_at = excluded.fetched_at \
+         WHERE excluded.fetched_at > records.fetched_at",
+        both,
+    )
+    .map_err(&write)?;
+    tx.execute("DELETE FROM records WHERE work = ?1", params![from])
+        .map_err(&write)?;
+    tx.execute("UPDATE work_ids SET work = ?2 WHERE work = ?1", both)
+        .map_err(&write)?;
+    tx.execute(
+        "INSERT INTO cites (src, dst_key, dst) SELECT ?2, dst_key, dst FROM cites WHERE src = ?1 \
+         ON CONFLICT (src, dst_key) DO NOTHING",
+        both,
+    )
+    .map_err(&write)?;
+    tx.execute("DELETE FROM cites WHERE src = ?1", params![from])
+        .map_err(&write)?;
+    tx.execute("UPDATE cites SET dst = ?2 WHERE dst = ?1", both)
+        .map_err(&write)?;
+    tx.execute("UPDATE run_items SET work = ?2 WHERE work = ?1", both)
+        .map_err(&write)?;
+    tx.execute(
+        "UPDATE works SET added_at = min(added_at, (SELECT added_at FROM works WHERE id = ?1)) WHERE id = ?2",
+        both,
+    )
+    .map_err(&write)?;
+    tx.execute("DELETE FROM works_text WHERE rowid = ?1", params![from])
+        .map_err(&write)?;
+    tx.execute("DELETE FROM works WHERE id = ?1", params![from])
+        .map_err(&write)?;
+    Ok(())
 }
 
 /// Every answer kept about one work, oldest first.
@@ -620,8 +687,15 @@ fn file(
 /// kept, and files its identifiers, its links and its text for searching.
 fn put_one(tx: &rusqlite::Transaction<'_>, entry: &Entry) -> Result<i64> {
     let write = failed("written");
+    if entry.records.is_empty() {
+        return Err(Error::store(
+            "written",
+            "a work that no service has described cannot be kept",
+        ));
+    }
     let now = seconds();
-    let id = if let Some(id) = known(tx, &entry.work)? {
+    let mut same = known(tx, &entry.work)?.into_iter();
+    let id = if let Some(id) = same.next() {
         id
     } else {
         tx.execute(
@@ -649,7 +723,16 @@ fn put_one(tx: &rusqlite::Transaction<'_>, entry: &Entry) -> Result<i64> {
     }
     // The description is made anew from everything kept, so that an earlier answer of one
     // service is not lost when another service answers later.
-    let work = merge::join(&records_of(tx, id)?);
+    let mut work = merge::join(&records_of(tx, id)?);
+    // The library knew this work as two: one service had filed it under its DOI and another
+    // under its PubMed number, and now an answer carries both. They become one, unless what is
+    // known by now says that they differ.
+    for other in same {
+        if kept(tx, other)?.is_some_and(|k| !k.ids.conflicts(&work.ids)) {
+            absorb(tx, other, id)?;
+            work = merge::join(&records_of(tx, id)?);
+        }
+    }
     tx.execute(
         "UPDATE works SET title = ?2, year = ?3, kind = ?4, cited_by = ?5, retracted = ?6, title_key = ?7, \
          first_family = ?8, json = ?9, updated_at = ?10 WHERE id = ?1",
@@ -790,6 +873,197 @@ mod tests {
     }
 
     const TITLE: &str = "Implicit theories of intelligence predict achievement";
+
+    /// One service's answer about one work, as an entry of its own.
+    fn told(source: SourceId, ids: Ids, title: &str, cites: &[&str]) -> Entry {
+        let mut e = entry(source, None, title, cites);
+        e.work.ids = ids.clone();
+        e.records[0].work.ids = ids;
+        e
+    }
+
+    /// A run that lists one work.
+    fn run_of(store: &Store, work: i64) -> Run {
+        let mut run = Run {
+            id: 0,
+            reading: Reading::default(),
+            started_at: 1_800_000_000,
+            took_ms: 1,
+            notes: Vec::new(),
+            stats: Stats::default(),
+            items: vec![Item {
+                id: 0,
+                list: List::Main,
+                place: 1,
+                work: store.work(work).unwrap().unwrap(),
+                score: 1.0,
+                why: Why::default(),
+                routes: Vec::new(),
+            }],
+        };
+        store.keep_run(&mut run, &[work]).unwrap();
+        run
+    }
+
+    #[test]
+    fn two_works_of_the_library_become_one_when_an_answer_links_them() {
+        let store = Store::in_memory().unwrap();
+        let doi = || Ids {
+            doi: Some("10.1/a".into()),
+            ..Ids::default()
+        };
+        let pmid = || Ids {
+            pmid: Some("111".into()),
+            ..Ids::default()
+        };
+        // A publisher knows the work by its DOI and under its English title; an index knows it
+        // by its PubMed number and under the original title. Nothing says they are one work.
+        let first = store
+            .put(&[&told(SourceId::Crossref, doi(), TITLE, &["doi:10.1/x"])])
+            .unwrap()[0];
+        let second = store
+            .put(&[&told(
+                SourceId::PubMed,
+                pmid(),
+                "Theories implicites de l'intelligence",
+                &["pmid:5", "doi:10.1/x"],
+            )])
+            .unwrap()[0];
+        assert_ne!(first, second);
+        // Two other works cite it, one by each identifier, and a run lists the second.
+        let citing = store
+            .put(&[
+                &told(
+                    SourceId::OpenAlex,
+                    Ids {
+                        doi: Some("10.1/citing-one".into()),
+                        ..Ids::default()
+                    },
+                    "The first citing work of this test",
+                    &["doi:10.1/a"],
+                ),
+                &told(
+                    SourceId::OpenAlex,
+                    Ids {
+                        doi: Some("10.1/citing-two".into()),
+                        ..Ids::default()
+                    },
+                    "The second citing work of this test",
+                    &["pmid:111"],
+                ),
+            ])
+            .unwrap();
+        let run = run_of(&store, second);
+        assert_eq!(store.counts().unwrap().works, 4);
+
+        // Then an answer carries both identifiers.
+        let both = Ids {
+            doi: Some("10.1/a".into()),
+            pmid: Some("111".into()),
+            ..Ids::default()
+        };
+        let joined = store
+            .put(&[&told(SourceId::EuropePmc, both.clone(), TITLE, &[])])
+            .unwrap()[0];
+        assert_eq!(joined, first, "the work keeps the key it had first");
+        let c = store.counts().unwrap();
+        assert_eq!(
+            (c.works, c.records),
+            (3, 5),
+            "nothing said about it is lost"
+        );
+        assert_eq!(store.work(first).unwrap().unwrap().ids, both);
+        assert_eq!(store.work(second).unwrap(), None);
+        // Its links are those of both, each once, and the works that cite it point to it.
+        let db = store.db();
+        let links = |sql: &str| -> Vec<(i64, String, Option<i64>)> {
+            db.prepare(sql)
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            links("SELECT src, dst_key, dst FROM cites ORDER BY src, dst_key"),
+            [
+                (first, "doi:10.1/x".to_owned(), None),
+                (first, "pmid:5".to_owned(), None),
+                (citing[0], "doi:10.1/a".to_owned(), Some(first)),
+                (citing[1], "pmid:111".to_owned(), Some(first)),
+            ]
+        );
+        drop(db);
+        // The run that listed it still does, and a search finds it once.
+        let again = store.run(Some(run.id)).unwrap().unwrap();
+        assert_eq!(again.items.len(), 1);
+        assert_eq!(again.items[0].id, first);
+        let found = store.find("implicit theories intelligence", 10).unwrap();
+        assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [first]);
+        assert_eq!(store.find("theories implicites", 10).unwrap(), []);
+    }
+
+    #[test]
+    fn chapters_that_share_the_isbn_of_their_book_stay_apart() {
+        let store = Store::in_memory().unwrap();
+        let chapter = |doi: &str| Ids {
+            doi: Some(doi.to_owned()),
+            isbn: vec!["9780000000002".into()],
+            ..Ids::default()
+        };
+        let one = store
+            .put(&[&told(
+                SourceId::Crossref,
+                chapter("10.1/book.ch1"),
+                "The first chapter of the book of this test",
+                &[],
+            )])
+            .unwrap()[0];
+        let two = store
+            .put(&[&told(
+                SourceId::Crossref,
+                chapter("10.1/book.ch2"),
+                "The second chapter of the book of this test",
+                &[],
+            )])
+            .unwrap()[0];
+        assert_ne!(one, two);
+        assert_eq!(store.counts().unwrap().works, 2);
+        // Asked again, each is found as itself.
+        let again = store
+            .put(&[&told(
+                SourceId::Crossref,
+                chapter("10.1/book.ch2"),
+                "The second chapter of the book of this test",
+                &[],
+            )])
+            .unwrap()[0];
+        assert_eq!(again, two);
+        assert_eq!(store.counts().unwrap().works, 2);
+    }
+
+    #[test]
+    fn a_work_that_nothing_describes_is_refused() {
+        let store = Store::in_memory().unwrap();
+        assert!(store.put(&[&Entry::default()]).is_err());
+        assert_eq!(store.counts().unwrap().works, 0);
+    }
+
+    #[test]
+    fn every_table_that_points_to_a_work_is_moved_when_two_works_become_one() {
+        let store = Store::in_memory().unwrap();
+        let db = store.db();
+        let mut tables: Vec<String> = db
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE '%REFERENCES works%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        tables.sort();
+        // When this fails, a table was added: move its rows in `absorb`, then name it here.
+        assert_eq!(tables, ["cites", "records", "run_items", "work_ids"]);
+    }
 
     #[test]
     fn a_work_is_kept_once_and_brought_up_to_date() {

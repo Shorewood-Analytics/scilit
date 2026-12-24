@@ -244,6 +244,9 @@ pub struct Venue {
     /// With hyphen: `0033-295X`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issn: Vec<String>,
+    /// For a chapter or a paper in a volume: the ISBNs of the book it is in, digits only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isbn: Vec<String>,
 }
 
 /// A place where the text of a work can be read.

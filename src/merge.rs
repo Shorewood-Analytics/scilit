@@ -94,7 +94,8 @@ impl Pool {
     }
 
     /// Adds what a service said, joins it with what is known, and gives the place of the work.
-    pub fn add(&mut self, record: Record, route: Option<Route>) -> usize {
+    pub fn add(&mut self, mut record: Record, route: Option<Route>) -> usize {
+        own_identifiers(&mut record.work);
         let at = self.home(&record.work).unwrap_or_else(|| {
             self.entries.push(Entry::default());
             self.entries.len() - 1
@@ -132,10 +133,18 @@ impl Pool {
                 self.fold(other, at);
             }
         }
-        let entry = &self.entries[at];
-        for key in entry.work.ids.keys() {
-            self.by_key.insert(key, at);
+        for key in self.entries[at].work.ids.keys() {
+            // When two works claim one identifier, the services disagree. The first keeps it,
+            // so that what arrives later cannot take over the links that point there.
+            let held = self
+                .by_key
+                .get(&key)
+                .is_some_and(|&other| other != at && !self.entries[other].is_gone());
+            if !held {
+                self.by_key.insert(key, at);
+            }
         }
+        let entry = &self.entries[at];
         let title = text::title_key(&entry.work.title);
         if !title.is_empty() {
             let places = self.by_title.entry(title).or_default();
@@ -183,12 +192,16 @@ impl Pool {
     /// Where a work belongs: with the entry that shares an identifier, or else with one that has
     /// the same title, year and first author and no identifier that says otherwise.
     fn home(&self, work: &Work) -> Option<usize> {
-        let by_id = work.ids.keys().into_iter().find_map(|k| self.find(&k));
-        if let Some(at) = by_id {
-            // A shared ISBN is not enough when the other identifiers disagree.
-            if !self.entries[at].work.ids.conflicts(&work.ids) {
-                return Some(at);
-            }
+        // A shared ISBN is not enough when the other identifiers disagree: the chapters of a
+        // book carry its ISBN.
+        let by_id = work
+            .ids
+            .keys()
+            .into_iter()
+            .filter_map(|k| self.find(&k))
+            .find(|&at| !self.entries[at].work.ids.conflicts(&work.ids));
+        if by_id.is_some() {
+            return by_id;
         }
         let title = text::title_key(&work.title);
         self.by_title
@@ -196,6 +209,29 @@ impl Pool {
             .iter()
             .copied()
             .find(|&at| same_work(&self.entries[at].work, work))
+    }
+}
+
+/// An ISBN names a book. On a chapter, an article or a conference paper it names the book the
+/// work is in, and sharing it does not make two works one: there it is kept with the place of
+/// publication, and not as an identifier of the work.
+fn own_identifiers(work: &mut Work) {
+    let in_a_book = matches!(
+        work.kind,
+        Kind::Article
+            | Kind::Review
+            | Kind::Chapter
+            | Kind::Proceedings
+            | Kind::Preprint
+            | Kind::Note
+    );
+    if in_a_book && !work.ids.isbn.is_empty() {
+        let venue = work.venue.get_or_insert_with(crate::model::Venue::default);
+        for isbn in std::mem::take(&mut work.ids.isbn) {
+            if !venue.isbn.contains(&isbn) {
+                venue.isbn.push(isbn);
+            }
+        }
     }
 }
 
@@ -265,6 +301,13 @@ fn unite(work: &mut Work, facts: &[&Record]) {
         for other in &r.work.related {
             if work.related.len() < 40 && !work.related.contains(other) {
                 work.related.push(other.clone());
+            }
+        }
+        if let (Some(mine), Some(theirs)) = (work.venue.as_mut(), r.work.venue.as_ref()) {
+            for isbn in &theirs.isbn {
+                if !mine.isbn.contains(isbn) {
+                    mine.isbn.push(isbn.clone());
+                }
             }
         }
     }
@@ -596,6 +639,91 @@ mod tests {
         assert!(joined.cites.contains("doi:10.5/cited"));
         assert_eq!(joined.routes, [Route::Named]);
         assert_eq!(joined.work.ids.pmid.as_deref(), Some("77"));
+    }
+
+    #[test]
+    fn a_record_joins_the_entry_that_fits_and_the_first_claim_to_an_identifier_stands() {
+        let mut pool = Pool::default();
+        let with = |ids: Ids, title: &str, source: SourceId| {
+            let mut r = record(source, None, title, 2010, "Ada Example");
+            r.work.ids = ids;
+            r
+        };
+        let x = pool.add(
+            with(
+                Ids {
+                    doi: Some("10.1/d".into()),
+                    pmid: Some("1".into()),
+                    ..Ids::default()
+                },
+                "The first work of this test",
+                SourceId::OpenAlex,
+            ),
+            None,
+        );
+        let y = pool.add(
+            with(
+                Ids {
+                    pmcid: Some("PMC9".into()),
+                    ..Ids::default()
+                },
+                "The second work of this test",
+                SourceId::EuropePmc,
+            ),
+            None,
+        );
+        // This answer shares its DOI with the first work, yet names another PubMed number: it
+        // is not that work. It is the second, by its PMC number.
+        let at = pool.add(
+            with(
+                Ids {
+                    doi: Some("10.1/d".into()),
+                    pmid: Some("2".into()),
+                    pmcid: Some("PMC9".into()),
+                    ..Ids::default()
+                },
+                "The second work of this test",
+                SourceId::PubMed,
+            ),
+            None,
+        );
+        assert_eq!(at, y);
+        assert_eq!(pool.count(), 2);
+        assert_eq!(pool.entries()[y].records.len(), 2);
+        // The services disagree about the DOI: links to it go on pointing where they did.
+        assert_eq!(pool.find("doi:10.1/d"), Some(x));
+        assert_eq!(pool.find("pmid:2"), Some(y));
+    }
+
+    #[test]
+    fn a_chapter_is_not_its_book_though_it_carries_the_isbn() {
+        let mut pool = Pool::default();
+        let isbn = || vec!["9780000000002".to_owned()];
+        let mut book = record(
+            SourceId::OpenLibrary,
+            None,
+            "The book of this test",
+            2006,
+            "Ada Example",
+        );
+        book.work.kind = Kind::Book;
+        book.work.ids.isbn = isbn();
+        let book = pool.add(book, None);
+        let chapter = |doi: &str, title: &str| {
+            let mut r = record(SourceId::Crossref, Some(doi), title, 2006, "Ada Example");
+            r.work.kind = Kind::Chapter;
+            r.work.ids.isbn = isbn();
+            r
+        };
+        let one = pool.add(chapter("10.1/book.ch1", "The first chapter"), None);
+        let two = pool.add(chapter("10.1/book.ch2", "The second chapter"), None);
+        assert_eq!(pool.count(), 3);
+        assert!(book != one && one != two && book != two);
+        // The ISBN stays the book's, and each chapter says which book it is in.
+        assert_eq!(pool.find("isbn:9780000000002"), Some(book));
+        let w = &pool.entries()[one].work;
+        assert_eq!(w.ids.isbn, Vec::<String>::new());
+        assert_eq!(w.venue.as_ref().unwrap().isbn, isbn());
     }
 
     #[test]

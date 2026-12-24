@@ -444,6 +444,7 @@ fn work(v: &Value) -> Option<Record> {
             Some(Venue {
                 name: string(s, "display_name")?,
                 short: None,
+                isbn: Vec::new(),
                 issn: s.get("issn").and_then(Value::as_array).map_or_default(|a| {
                     a.iter()
                         .filter_map(Value::as_str)
