@@ -1,0 +1,389 @@
+/* One look for the pages of the server and for the page that works alone in a browser.
+   Everything that can be pressed is at least 48 pixels high and stands apart from its neighbours. */
+:root {
+  color-scheme: light dark;
+  --ink: #1a1d21;
+  --soft: #49515b;
+  --paper: #ffffff;
+  --tint: #f1f4f8;
+  --line: #727b85;
+  --link: #0b539e;
+  --seen: #68288a;
+  --press: #0b539e;
+  --on-press: #ffffff;
+  --warn: #8a2a05;
+  --warn-tint: #fff3ea;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #eceff3;
+    --soft: #bcc5cf;
+    --paper: #14181d;
+    --tint: #202832;
+    --line: #8d98a4;
+    --link: #92c5ff;
+    --seen: #d8aef3;
+    --press: #92c5ff;
+    --on-press: #0c1117;
+    --warn: #ffb790;
+    --warn-tint: #35210f;
+  }
+}
+
+*,
+::before,
+::after {
+  box-sizing: border-box;
+}
+html {
+  font: 112.5%/1.55 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", Arial, sans-serif;
+  background: var(--paper);
+  color: var(--ink);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+body {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.top,
+main,
+.end {
+  max-width: 58rem;
+  margin-inline: auto;
+  padding: 0.5rem 1rem;
+}
+main {
+  padding-bottom: 4rem;
+}
+h1,
+h2,
+h3,
+h4 {
+  line-height: 1.3;
+  margin: 1.75rem 0 0.5rem;
+}
+h1 {
+  font-size: 1.6rem;
+  margin-top: 1rem;
+}
+h2 {
+  font-size: 1.3rem;
+}
+h3,
+h4 {
+  font-size: 1.05rem;
+}
+p,
+ul,
+ol,
+dl {
+  margin: 0.5rem 0;
+}
+a {
+  color: var(--link);
+  text-underline-offset: 0.2em;
+}
+a:visited {
+  color: var(--seen);
+}
+/* A link in running text can be pressed a little above and below its words too. The lines stay where they are. */
+p a:not(.big),
+li a:not(.big),
+dd a:not(.big) {
+  padding-block: 0.4rem;
+}
+:focus-visible {
+  outline: 4px solid var(--link);
+  outline-offset: 3px;
+  border-radius: 2px;
+}
+.skip {
+  position: absolute;
+  left: -100rem;
+}
+.skip:focus {
+  position: static;
+  display: inline-block;
+  padding: 0.75rem;
+}
+
+/* The way around: every link is a large target. */
+.top nav ul,
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  list-style: none;
+  margin: 0.5rem 0;
+  padding: 0;
+  align-items: center;
+}
+.top nav {
+  border-bottom: 1px solid var(--line);
+}
+.top nav a,
+.big {
+  display: inline-flex;
+  align-items: center;
+  min-height: 3rem;
+  min-width: 3rem;
+  padding-block: 0.4rem;
+}
+.row > .big {
+  margin-inline-end: 1.6rem;
+}
+/* The words of the menu begin where the text begins. Only the area for pressing reaches further out. */
+.top nav a {
+  padding-inline: 0.8rem;
+}
+.top nav ul {
+  margin-inline-start: -0.8rem;
+}
+.top nav a[aria-current] {
+  color: var(--ink);
+  font-weight: 700;
+  background: var(--tint);
+  border-radius: 0.4rem;
+}
+
+/* Things to fill in and to press. */
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+input:not([type="checkbox"], [type="radio"]),
+select,
+textarea {
+  display: block;
+  width: 100%;
+  min-height: 3rem;
+  padding: 0.6rem 0.75rem;
+  background: var(--paper);
+  border: 2px solid var(--line);
+  border-radius: 0.4rem;
+}
+input[type="number"],
+input[inputmode="numeric"] {
+  width: 9rem;
+}
+input[type="file"] {
+  padding: 0.5rem;
+}
+input::file-selector-button {
+  font: inherit;
+  font-weight: 600;
+  min-height: 2.5rem;
+  padding: 0.3rem 0.9rem;
+  margin-right: 0.8rem;
+  background: var(--paper);
+  border: 2px solid var(--press);
+  border-radius: 0.4rem;
+  color: var(--press);
+  cursor: pointer;
+}
+textarea {
+  min-height: 8rem;
+}
+button {
+  min-height: 3rem;
+  min-width: 3rem;
+  padding: 0.6rem 1.1rem;
+  background: var(--paper);
+  border: 2px solid var(--press);
+  border-radius: 0.4rem;
+  color: var(--press);
+  font-weight: 600;
+  cursor: pointer;
+}
+button.main {
+  background: var(--press);
+  color: var(--on-press);
+}
+button.huge {
+  min-height: 4.5rem;
+  min-width: 9rem;
+  font-size: 1.2rem;
+}
+button:disabled {
+  border-style: dashed;
+  cursor: default;
+  opacity: 0.75;
+}
+form {
+  margin: 0.75rem 0;
+}
+label,
+legend {
+  display: block;
+  font-weight: 600;
+  margin: 0.75rem 0 0.3rem;
+}
+fieldset {
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  margin: 1rem 0;
+  padding: 0.25rem 0.9rem 0.75rem;
+}
+legend {
+  padding: 0 0.4rem;
+  margin: 0;
+}
+.hint {
+  color: var(--soft);
+  font-weight: 400;
+  margin: 0.2rem 0 0.4rem;
+}
+/* A box to tick, with its words: all of it can be pressed. */
+.tick {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.7rem;
+  min-height: 3rem;
+  padding: 0.3rem 0.9rem 0.3rem 0.3rem;
+  margin: 0;
+  font-weight: 400;
+  cursor: pointer;
+}
+.tick input {
+  flex: none;
+  width: 1.6rem;
+  height: 1.6rem;
+  margin: 0;
+  accent-color: var(--press);
+  /* The edge that browsers draw is hard to see in the dark. */
+  border-radius: 0.2rem;
+  box-shadow: 0 0 0 2px var(--line);
+}
+.tick input[type="radio"] {
+  border-radius: 50%;
+}
+
+/* What unfolds. */
+details {
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  margin: 0.75rem 0;
+  padding: 0 0.9rem;
+}
+summary {
+  min-height: 3rem;
+  padding: 0.7rem 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+details[open] {
+  padding-bottom: 0.75rem;
+}
+
+/* Lists of papers. */
+.papers {
+  padding: 0;
+  list-style: none;
+}
+.papers > li {
+  border-top: 1px solid var(--line);
+  padding: 0.9rem 0;
+}
+.papers h2,
+.papers h3 {
+  font-size: 1.1rem;
+  margin: 0 0 0.3rem;
+}
+.papers a:not(.big) {
+  display: inline-block;
+  padding: 0.3rem 0;
+}
+.facts {
+  color: var(--soft);
+}
+.facts p {
+  margin: 0.15rem 0;
+}
+dl.table {
+  display: grid;
+  grid-template-columns: minmax(7rem, max-content) 1fr;
+  gap: 0.35rem 1.25rem;
+}
+dl.table dt {
+  font-weight: 600;
+}
+dl.table dd {
+  margin: 0;
+}
+.wide {
+  overflow-x: auto;
+}
+table {
+  border-collapse: collapse;
+}
+th,
+td {
+  text-align: left;
+  vertical-align: top;
+  padding: 0.5rem 1rem 0.5rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+/* What the program has to say. The words carry the meaning, not the colour. */
+.say,
+.warn {
+  border-left: 0.4rem solid var(--press);
+  background: var(--tint);
+  padding: 0.7rem 1rem;
+  margin: 0.9rem 0;
+}
+.warn {
+  border-color: var(--warn);
+  background: var(--warn-tint);
+}
+strong.warned {
+  color: var(--warn);
+}
+pre,
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.95em;
+}
+pre {
+  white-space: pre-wrap;
+  background: var(--tint);
+  padding: 0.75rem;
+  margin: 0.5rem 0;
+}
+.end {
+  border-top: 1px solid var(--line);
+  color: var(--soft);
+}
+
+@media (max-width: 34rem) {
+  dl.table {
+    display: block;
+  }
+  dl.table dd {
+    margin-bottom: 0.6rem;
+  }
+  .wide-buttons button {
+    width: 100%;
+  }
+}
+@media (forced-colors: active) {
+  button,
+  .say,
+  .warn {
+    border: 2px solid;
+  }
+}
+@media print {
+  .top nav,
+  form,
+  .skip {
+    display: none;
+  }
+  a {
+    color: inherit;
+  }
+}

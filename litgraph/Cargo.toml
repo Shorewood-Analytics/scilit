@@ -1,0 +1,85 @@
+[workspace]
+members = ["server", "wasm"]
+default-members = ["."]
+
+[package]
+name = "litgraph"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "Find, connect and organise scholarly literature"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "lit"
+path = "src/main.rs"
+required-features = ["native"]
+
+[features]
+default = ["native"]
+# Reading PDF files; works in a web page too.
+pdf = ["dep:hayro-font", "dep:hayro-syntax", "dep:miniz_oxide"]
+# Everything that needs a computer: database, search index, command line. A web page is built without it.
+native = [
+    "pdf",
+    "dep:bytes",
+    "dep:clap",
+    "dep:deadpool-postgres",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:tantivy",
+    "dep:tokio-postgres",
+    "dep:tokio-postgres-rustls",
+    "reqwest/gzip",
+    "reqwest/http2",
+    "reqwest/rustls",
+    "reqwest/system-proxy",
+]
+
+[dependencies]
+bytes = { version = "1", optional = true }
+clap = { version = "4.6.10", features = ["derive", "env"], optional = true }
+deadpool-postgres = { version = "0.15.0", optional = true }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+futures = "0.3.34"
+hayro-font = { version = "0.6.0", optional = true }
+hayro-syntax = { version = "0.10.0", default-features = false, features = ["std"], optional = true }
+md-5 = "0.11.0"
+miniz_oxide = { version = "0.8.9", optional = true }
+quick-xml = "0.43.0"
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["form", "query", "stream"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12", "logging", "aws_lc_rs"], optional = true }
+rustls-native-certs = { version = "0.8.5", optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tantivy = { version = "0.27.0", default-features = false, features = ["mmap", "lz4-compression"], optional = true }
+thiserror = "2.0.21"
+tokio-postgres = { version = "0.7.19", optional = true }
+tokio-postgres-rustls = { version = "0.14.0", features = ["aws-lc-rs"], optional = true }
+unicode-normalization = "0.1.26"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# For the web page: as small as possible, because every visitor has to load it.
+[profile.release-wasm]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "none" # wasm-bindgen and wasm-opt need a section that stripping removes; they strip the rest
