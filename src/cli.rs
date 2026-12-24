@@ -330,6 +330,7 @@ async fn search(args: &Args, words: &[String], path: &std::path::Path) -> Result
         words: words.to_vec(),
         top: usize::from(args.top),
         guess_author: !args.plain,
+        thorough: false,
         save: !args.no_save,
     };
     let tell = |p: Progress| {

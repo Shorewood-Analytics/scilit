@@ -23,7 +23,8 @@ const SELECT: &str = "id,doi,ids,title,display_name,publication_year,publication
 cited_by_count,is_retracted,is_authors_truncated,authorships,primary_location,biblio,open_access,\
 best_oa_location,referenced_works,abstract_inverted_index";
 
-/// Works on one page. The service documents 100 as its largest page.
+/// Works on one page. The service documents 100 as its largest page; 200 is an older limit that
+/// it still accepts and says not to build on.
 const PAGE: usize = 100;
 
 /// The service refuses pages beyond the first 10,000 works of a list.
@@ -85,6 +86,10 @@ impl Source for OpenAlex {
 
     fn can(&self, _what: Can) -> bool {
         true
+    }
+
+    fn knows(&self, ids: &Ids) -> bool {
+        ids.openalex.is_some() || ids.doi.is_some() || ids.pmid.is_some() || ids.pmcid.is_some()
     }
 
     fn people<'a>(&'a self, net: &'a Net, typed: &'a str) -> Fut<'a, Vec<AuthorHit>> {

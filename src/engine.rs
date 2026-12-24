@@ -7,7 +7,7 @@
 use crate::error::{Error, Result};
 use crate::ids::Ids;
 use crate::intent::{self, Draft, Reading, Topic, Unit};
-use crate::merge::Pool;
+use crate::merge::{Entry, Pool};
 use crate::model::{AuthorHit, Kind, Person, Record, Route, SourceId};
 use crate::net::{self, Net};
 use crate::rank::{self, Ranking, Scored};
@@ -15,10 +15,11 @@ use crate::sources::{Can, Found, Source, Who};
 use crate::store::{Item, List, Run, Stats, Store};
 use crate::text;
 use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// What to look for and how much.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +35,11 @@ pub struct Request {
     /// Whether to keep what is found in the library.
     #[serde(default = "yes")]
     pub save: bool,
+    /// Whether to wait for every source however long it takes, as a run in the background
+    /// does. Otherwise a source that is still out some seconds after another has answered is
+    /// left out of this run and named.
+    #[serde(default)]
+    pub thorough: bool,
 }
 
 fn yes() -> bool {
@@ -52,6 +58,7 @@ impl Request {
             top: Self::default_top(),
             guess_author: true,
             save: true,
+            thorough: false,
         }
     }
 }
@@ -90,8 +97,19 @@ pub type Tell<'a> = &'a (dyn Fn(Progress) + Send + Sync);
 const AUTHOR_WORKS: usize = 2_000;
 /// At most this many works are taken from one source for a search by words.
 const HITS: usize = 200;
-/// At most this many works that the on-topic works cite are fetched in addition.
-const NEAR_FETCH: usize = 60;
+/// At most this many works that the on-topic works cite are fetched in addition. Services name
+/// a cited work each in their own way, so one work can take two or three of these.
+const NEAR_FETCH: usize = 100;
+/// At most this many works on the topic get what every source knows about them before the
+/// ranking is made.
+const COMPLETED: usize = 200;
+/// How long a round of questions goes on waiting for the slower sources. When that time has
+/// passed and one source has answered, the run goes on without the others, and a note names
+/// them. A thorough run waits for all.
+const ROUND: Duration = Duration::from_secs(8);
+/// How many works beyond those asked for get every source's details, in case the last ranking
+/// moves one of them into the list.
+const MARGIN: usize = 5;
 /// How many works by others are listed.
 const NEAR_LISTED: usize = 10;
 
@@ -119,6 +137,27 @@ type Try = (Vec<String>, Vec<Unit>, Vec<(text::NameFit, AuthorHit)>);
 /// One stage of gathering: the records each source gave, with the source.
 type Answers = Vec<(SourceId, Found)>;
 
+/// One round of questions to the sources.
+struct Round<'r> {
+    /// What is asked, for the line that tells progress: "the topic".
+    about: &'r str,
+    /// How long to wait for the slower sources. `None` means as long as the door allows.
+    within: Option<Duration>,
+    /// Whether the round must wait, beyond that time, until one source has answered: true when
+    /// the run cannot go on without an answer, false when the round only adds details.
+    need_one: bool,
+    /// What to say, after the reason, when a source fails.
+    without: &'r str,
+}
+
+/// Whether a work is the author's own or was named by the person, when a request names an author.
+fn is_own(entry: &Entry) -> bool {
+    entry
+        .routes
+        .iter()
+        .any(|r| matches!(r, Route::ByAuthor { .. } | Route::Named))
+}
+
 /// What went wrong or needs saying in a run.
 #[derive(Debug, Default)]
 struct Log {
@@ -126,6 +165,25 @@ struct Log {
     notes: Vec<String>,
     /// The sources that did not answer, with the reason.
     failures: Vec<String>,
+    /// The sources that failed, in the order in which they first did.
+    failed: Vec<SourceId>,
+    /// The sources that could not be reached or took too long. They are not asked again in this
+    /// run, so that one slow service costs the run its waiting time once and not at every step.
+    out: Vec<SourceId>,
+}
+
+impl Log {
+    /// Records that `source` failed with `e`. The person is told once for each source.
+    fn fail(&mut self, source: SourceId, e: &Error, without: &str) {
+        if !self.failed.contains(&source) {
+            self.failed.push(source);
+            self.notes.push(format!("{e}. {without}"));
+        }
+        if matches!(e, Error::Unreachable { .. }) && !self.out.contains(&source) {
+            self.out.push(source);
+        }
+        self.failures.push(e.to_string());
+    }
 }
 
 /// A guessed author must have at least this many works: indexes hold many stray names with one
@@ -137,7 +195,7 @@ const NAME_CHECKS: usize = 2;
 const UNCHECKED_AUTHOR_CITED: u32 = 100;
 /// The two checks that only refine how the words are read get this long. When they have not
 /// answered by then, the request goes on without them.
-const REFINING: std::time::Duration = std::time::Duration::from_secs(6);
+const REFINING: Duration = Duration::from_secs(6);
 /// The longest request, in words and in characters. Longer ones are refused, not cut.
 const LONGEST: (usize, usize) = (60, 600);
 
@@ -171,14 +229,13 @@ impl Engine {
         &self.net
     }
 
-    /// Asks every source that can do `what`, all at once. A source that fails is told and noted,
-    /// and the others still count.
+    /// Asks every source that can do `what`, all at once, and waits as [`Engine::put`] does.
     async fn ask<'a, F>(
         &'a self,
         what: Can,
         about: &str,
+        got: &mut Gathered,
         tell: Tell<'_>,
-        log: &mut Log,
         call: F,
     ) -> Answers
     where
@@ -188,33 +245,144 @@ impl Engine {
             .sources
             .iter()
             .map(AsRef::as_ref)
-            .filter(|s| s.can(what))
+            .filter(|s| s.can(what) && !got.log.out.contains(&s.id()))
             .collect();
-        let answers = join_all(able.iter().map(|s| call(*s))).await;
-        let mut good = Vec::new();
-        for (source, answer) in able.iter().zip(answers) {
-            match answer {
+        let round = Round {
+            about,
+            within: got.within,
+            need_one: true,
+            without: "The lists were made without it.",
+        };
+        Self::put(&able, &round, tell, &mut got.log, call).await
+    }
+
+    /// Asks each of `able` at once and takes the answers as they come. The round ends when all
+    /// have answered, or when the time it allows has passed; a round that needs an answer waits
+    /// on until one source has given one. A source that fails or is still out at the end is
+    /// told and noted, and the others still count. The answers come back in the order of `able`.
+    async fn put<'a, F>(
+        able: &[&'a dyn Source],
+        round: &Round<'_>,
+        tell: Tell<'_>,
+        log: &mut Log,
+        call: F,
+    ) -> Answers
+    where
+        F: Fn(&'a dyn Source) -> crate::sources::Fut<'a, Found>,
+    {
+        let mut pending: FuturesUnordered<_> = able
+            .iter()
+            .enumerate()
+            .map(|(at, s)| {
+                let asked = call(*s);
+                async move { (at, asked.await) }
+            })
+            .collect();
+        let until = round.within.map(|d| tokio::time::Instant::now() + d);
+        let mut back: Vec<Option<Result<Found>>> = able.iter().map(|_| None).collect();
+        let mut good = 0;
+        loop {
+            let must_wait = round.need_one && good == 0;
+            let next = match until {
+                Some(at) if !must_wait => match tokio::time::timeout_at(at, pending.next()).await {
+                    Ok(next) => next,
+                    Err(_) => break,
+                },
+                _ => pending.next().await,
+            };
+            let Some((at, answer)) = next else { break };
+            good += usize::from(answer.is_ok());
+            back[at] = Some(answer);
+        }
+        drop(pending);
+        let mut answers = Vec::new();
+        for (source, answer) in able.iter().zip(back) {
+            let late = || Error::Unreachable {
+                service: source.id().name().to_owned(),
+                why: format!(
+                    "it took longer than {} s",
+                    round.within.unwrap_or_default().as_secs()
+                ),
+            };
+            match answer.unwrap_or_else(|| Err(late())) {
                 Ok(found) => {
                     tell(Progress::Answered {
                         source: source.id(),
-                        about: about.to_owned(),
+                        about: round.about.to_owned(),
                         works: found.records.len(),
                     });
                     log.notes.extend(found.notes.iter().cloned());
-                    good.push((source.id(), found));
+                    answers.push((source.id(), found));
                 }
                 Err(e) => {
                     tell(Progress::Failed {
                         source: source.id(),
                         why: e.to_string(),
                     });
-                    log.notes
-                        .push(format!("{e}. The lists were made without it."));
-                    log.failures.push(e.to_string());
+                    log.fail(source.id(), &e, round.without);
                 }
             }
         }
-        good
+        answers
+    }
+
+    /// Asks each source for the works at `places` that it has not described yet and has not
+    /// been asked for, so that every work carries what each service knows best: the publisher's
+    /// facts, the index's abstract and subject headings, and every list of references. Says
+    /// whether anything came.
+    async fn complete(
+        &self,
+        places: &[usize],
+        about: &str,
+        got: &mut Gathered,
+        tell: Tell<'_>,
+    ) -> bool {
+        let mut wanted: HashMap<SourceId, Vec<Ids>> = HashMap::new();
+        for source in self.sources.iter().filter(|s| s.can(Can::ByIds)) {
+            let id = source.id();
+            if got.log.out.contains(&id) {
+                continue;
+            }
+            let mut ids = Vec::new();
+            for &at in places {
+                let Some(entry) = got.pool.entries().get(at) else {
+                    continue;
+                };
+                let described = entry.records.iter().any(|r| r.source == id);
+                if entry.is_gone()
+                    || described
+                    || !source.knows(&entry.work.ids)
+                    || !got.asked.insert((id, at))
+                {
+                    continue;
+                }
+                ids.push(entry.work.ids.clone());
+            }
+            if !ids.is_empty() {
+                wanted.insert(id, ids);
+            }
+        }
+        let able: Vec<&dyn Source> = self
+            .sources
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|s| wanted.contains_key(&s.id()))
+            .collect();
+        if able.is_empty() {
+            return false;
+        }
+        let net = &self.net;
+        let round = Round {
+            about,
+            within: got.within,
+            need_one: false,
+            without: "Its details are missing from the works listed.",
+        };
+        let answers = Self::put(&able, &round, tell, &mut got.log, |s| {
+            s.by_ids(net, &wanted[&s.id()])
+        })
+        .await;
+        !got.take(answers, &|_, _| None).is_empty()
     }
 
     /// The people whose name fits each run of words that could be a name. Gives, for each run,
@@ -405,12 +573,15 @@ impl Engine {
                 "There is nothing to look for. Type an author, a topic, or both, for example: lit carol s dweck growth mindset".to_owned(),
             ));
         }
-        let mut got = Gathered::default();
+        let mut got = Gathered {
+            within: (!request.thorough).then_some(ROUND),
+            ..Gathered::default()
+        };
         let (who, units) = self.who(&draft, request.guess_author, &mut got.log).await;
         let mut view = View {
             topic: Topic::of(&units, draft.since, draft.until),
             who,
-            own: None,
+            own: false,
             author_works: None,
         };
         tell(Progress::Read {
@@ -423,13 +594,10 @@ impl Engine {
             got.log.failures.dedup();
             return Err(Error::NoAnswer(got.log.failures.join("; ")));
         }
-        let candidate = |at: usize| view.own.as_ref().is_none_or(|set| set.contains(&at));
-        let mut ranking = rank::rank(&got.pool, &view.topic, &candidate);
-        if self.cited_most(&ranking, &mut got, tell).await {
-            ranking = rank::rank(&got.pool, &view.topic, &candidate);
-        }
+        let own = view.own;
+        let ranking = self.ranked(&view, request.top, &mut got, tell).await;
 
-        let chosen = listed(&got.pool, &ranking, request.top, view.own.is_some());
+        let chosen = listed(&got.pool, &ranking, request.top, own);
         let run = Run {
             id: 0,
             reading: view.reading(request, &draft),
@@ -437,7 +605,7 @@ impl Engine {
             took_ms: u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX),
             notes: got.log.notes,
             stats: Stats {
-                gathered: u32::try_from(got.pool.len()).unwrap_or(u32::MAX),
+                gathered: u32::try_from(got.pool.count()).unwrap_or(u32::MAX),
                 on_topic: u32::try_from(ranking.seeds.len()).unwrap_or(u32::MAX),
                 author_works: view.author_works,
                 requests: u32::try_from(self.net.sent().len() - before).unwrap_or(u32::MAX),
@@ -450,31 +618,49 @@ impl Engine {
         let Some(store) = self.store.as_ref().filter(|_| request.save) else {
             return Ok(run);
         };
-        // Everything an author wrote belongs to a request for that author. A search by words
-        // also brings works about something else; of those, only the ones that count are kept.
-        let mut wanted: BTreeSet<usize> = chosen.iter().map(|c| c.1.at).collect();
-        if view.own.is_some() {
-            wanted.extend(0..got.pool.len());
-        } else {
-            wanted.extend(ranking.main.iter().map(|s| s.at));
-            let named = |e: &crate::merge::Entry| e.routes.contains(&Route::Named);
-            wanted.extend(
-                got.pool
-                    .entries()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| named(e))
-                    .map(|(at, _)| at),
-            );
+        let wanted = to_keep(&got.pool, &ranking, &chosen, own);
+        keep(Arc::clone(store), got.pool, run, &chosen, wanted).await
+    }
+
+    /// Ranks what has been gathered, and before and after that brings in what makes the ranking
+    /// sound: every source's details and references for the works about the topic, then the
+    /// works that those cite most and nobody has described yet, then every source's details for
+    /// the works that will be listed.
+    async fn ranked(&self, view: &View, top: usize, got: &mut Gathered, tell: Tell<'_>) -> Ranking {
+        let own = view.own;
+        let candidate = move |e: &Entry| !own || is_own(e);
+        let mut ranking = rank::rank(&got.pool, &view.topic, &candidate);
+        // The works about the topic first get what every source knows about them, their lists
+        // of references above all: those decide which older works count as close to the topic.
+        let about: Vec<usize> = ranking.seeds.iter().copied().take(COMPLETED).collect();
+        if ranking.seeds.len() > about.len() {
+            got.log.notes.push(format!(
+                "{} works are about the topic. The first {} of them were looked up at every source; the others are described by the source that found them.",
+                ranking.seeds.len(),
+                about.len()
+            ));
         }
-        keep(
-            Arc::clone(store),
-            got.pool,
-            run,
-            &chosen,
-            wanted.into_iter().collect(),
-        )
-        .await
+        if self
+            .complete(&about, "more about the works on the topic", got, tell)
+            .await
+        {
+            ranking = rank::rank(&got.pool, &view.topic, &candidate);
+        }
+        if self.cited_most(&ranking, got, tell).await {
+            ranking = rank::rank(&got.pool, &view.topic, &candidate);
+        }
+        // What will be listed gets the same, so that each line carries the publisher's facts.
+        let shown: Vec<usize> = listed(&got.pool, &ranking, top + MARGIN, own)
+            .iter()
+            .map(|c| c.1.at)
+            .collect();
+        if self
+            .complete(&shown, "more about the works listed", got, tell)
+            .await
+        {
+            ranking = rank::rank(&got.pool, &view.topic, &candidate);
+        }
+        ranking
     }
 
     /// Gathers the works the request is about: the works named by identifier, then the author's
@@ -483,37 +669,28 @@ impl Engine {
         let net = &self.net;
         if !draft.named.is_empty() {
             let named = self
-                .ask(Can::ByIds, "the works named", tell, &mut got.log, |s| {
+                .ask(Can::ByIds, "the works named", got, tell, |s| {
                     s.by_ids(net, &draft.named)
                 })
                 .await;
-            if got.take(named, &|_, _| Route::Named).is_empty() {
+            if got.take(named, &|_, _| Some(Route::Named)).is_empty() {
                 got.log.notes.push(
                     "None of the identifiers given is known to the sources asked.".to_owned(),
                 );
             }
         }
-        let named: HashSet<usize> = (0..got.pool.len()).collect();
         if let Some(who) = view.who.take() {
             let topic = &view.topic;
             let answers = self
-                .ask(
-                    Can::ByAuthor,
-                    "the author's works",
-                    tell,
-                    &mut got.log,
-                    |s| s.by_author(net, &who, topic, AUTHOR_WORKS),
-                )
+                .ask(Can::ByAuthor, "the author's works", got, tell, |s| {
+                    s.by_author(net, &who, topic, AUTHOR_WORKS)
+                })
                 .await;
             view.author_works = answers.iter().filter_map(|(_, f)| f.total).max();
-            let mut own: HashSet<usize> = got
-                .take(answers, &|source, _| Route::ByAuthor { source })
-                .into_iter()
-                .collect();
-            own.extend(&named);
+            got.take(answers, &|source, _| Some(Route::ByAuthor { source }));
             // The author is known, but none of their works is about these words: the words were
             // read wrongly. Search all of them as a topic instead, and say so.
-            let about = rank::rank(&got.pool, &view.topic, &|at| own.contains(&at));
+            let about = rank::rank(&got.pool, &view.topic, &is_own);
             if about.main.is_empty() && !view.topic.is_empty() {
                 got.log.notes.push(format!(
                     "{} is a known author, but none of their works is about “{}”, so all the words were searched as a topic.",
@@ -523,20 +700,22 @@ impl Engine {
                 view.topic = Topic::of(&draft.units, draft.since, draft.until);
                 view.author_works = None;
             } else {
-                view.own = Some(own);
+                view.own = true;
                 view.who = Some(who);
             }
         }
         if view.who.is_none() && !view.topic.is_empty() {
             let topic = &view.topic;
             let answers = self
-                .ask(Can::Search, "the topic", tell, &mut got.log, |s| {
+                .ask(Can::Search, "the topic", got, tell, |s| {
                     s.search(net, topic, HITS)
                 })
                 .await;
-            got.take(answers, &|source, r| Route::Hit {
-                source,
-                place: r.place.unwrap_or(0),
+            got.take(answers, &|source, r| {
+                Some(Route::Hit {
+                    source,
+                    place: r.place.unwrap_or(0),
+                })
             });
         }
     }
@@ -555,24 +734,56 @@ impl Engine {
         if missing.is_empty() {
             return false;
         }
+        // Each source is asked for the works it could know: a publishers' index for those named
+        // by a DOI, the index that named a work by its own key for that key.
+        let mut wanted: HashMap<SourceId, Vec<Ids>> = HashMap::new();
+        for source in self.sources.iter().filter(|s| s.can(Can::ByIds)) {
+            let ids: Vec<Ids> = missing
+                .iter()
+                .map(|m| &m.0)
+                .filter(|ids| source.knows(ids))
+                .cloned()
+                .collect();
+            if !ids.is_empty() && !got.log.out.contains(&source.id()) {
+                wanted.insert(source.id(), ids);
+            }
+        }
+        let able: Vec<&dyn Source> = self
+            .sources
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|s| wanted.contains_key(&s.id()))
+            .collect();
+        if able.is_empty() {
+            return false;
+        }
         let net = &self.net;
-        let wanted: Vec<Ids> = missing.iter().map(|m| m.0.clone()).collect();
-        let answers = self
-            .ask(
-                Can::ByIds,
-                "what those works cite",
-                tell,
-                &mut got.log,
-                |s| s.by_ids(net, &wanted),
-            )
-            .await;
+        let round = Round {
+            about: "what those works cite",
+            within: got.within,
+            need_one: true,
+            without: "The lists were made without it.",
+        };
+        let answers = Self::put(&able, &round, tell, &mut got.log, |s| {
+            s.by_ids(net, &wanted[&s.id()])
+        })
+        .await;
         let added = got.take(answers, &|_, r| {
             let by = missing
                 .iter()
                 .find(|(ids, _)| r.work.ids.keys().iter().any(|k| ids.keys().contains(k)))
                 .map_or(0, |m| m.1);
-            Route::CitedBy { round: 1, by }
+            Some(Route::CitedBy { round: 1, by })
         });
+        // What a source was asked for here, it is not asked for again in this run.
+        for (source, ids) in &wanted {
+            for at in ids
+                .iter()
+                .filter_map(|i| i.keys().iter().find_map(|k| got.pool.find(k)))
+            {
+                got.asked.insert((*source, at));
+            }
+        }
         !added.is_empty()
     }
 }
@@ -586,11 +797,19 @@ struct Gathered {
     answered: Vec<SourceId>,
     /// What needs saying.
     log: Log,
+    /// How long a round waits for the slower sources; `None` in a thorough run.
+    within: Option<Duration>,
+    /// Which works each source has been asked to describe, by place in the pool.
+    asked: HashSet<(SourceId, usize)>,
 }
 
 impl Gathered {
     /// Puts answers into the pool and gives the places of their works.
-    fn take(&mut self, answers: Answers, route: &dyn Fn(SourceId, &Record) -> Route) -> Vec<usize> {
+    fn take(
+        &mut self,
+        answers: Answers,
+        route: &dyn Fn(SourceId, &Record) -> Option<Route>,
+    ) -> Vec<usize> {
         let mut places = Vec::new();
         for (source, found) in answers {
             if !self.answered.contains(&source) {
@@ -598,7 +817,7 @@ impl Gathered {
             }
             for record in found.records {
                 let r = route(source, &record);
-                places.push(self.pool.add(record, Some(r)));
+                places.push(self.pool.add(record, r));
             }
         }
         places
@@ -612,8 +831,9 @@ struct View {
     who: Option<Who>,
     /// What the request is about.
     topic: Topic,
-    /// The places of that person's works in the pool.
-    own: Option<HashSet<usize>>,
+    /// Whether the lists are of that person's works. False when the request names nobody, and
+    /// when none of the works of the person it names is about the other words.
+    own: bool,
     /// How many works the sources know of that person.
     author_works: Option<u64>,
 }
@@ -628,6 +848,22 @@ impl View {
             named: draft.named.clone(),
         }
     }
+}
+
+/// The places of the works that go into the library. Everything an author wrote belongs to a
+/// request for that author. A search by words also brings works about something else; of those,
+/// only the ones that count are kept: the ranked ones, the listed ones, and the ones the person
+/// named.
+fn to_keep(pool: &Pool, ranking: &Ranking, chosen: &[(List, Scored)], own: bool) -> Vec<usize> {
+    let entries = pool.entries();
+    let mut wanted: BTreeSet<usize> = chosen.iter().map(|c| c.1.at).collect();
+    if own {
+        wanted.extend((0..entries.len()).filter(|&at| !entries[at].is_gone()));
+    } else {
+        wanted.extend(ranking.main.iter().map(|s| s.at));
+        wanted.extend((0..entries.len()).filter(|&at| entries[at].routes.contains(&Route::Named)));
+    }
+    wanted.into_iter().collect()
 }
 
 /// Writes everything gathered into the library, and the run with its lists.
@@ -1161,6 +1397,191 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// Stands in for a publishers' index: it knows three of the works by the keys the first
+    /// source gave them, and adds a DOI, the volume and pages, and its own list of references.
+    struct Publisher {
+        asked: Mutex<Vec<Vec<String>>>,
+        slow: bool,
+    }
+
+    impl Source for Publisher {
+        fn id(&self) -> SourceId {
+            SourceId::Crossref
+        }
+        fn can(&self, what: Can) -> bool {
+            what == Can::ByIds
+        }
+        fn knows(&self, ids: &Ids) -> bool {
+            ids.openalex.is_some()
+        }
+        fn by_ids<'a>(&'a self, _: &'a Net, ids: &'a [Ids]) -> crate::sources::Fut<'a, Found> {
+            Box::pin(async move {
+                if self.slow {
+                    tokio::time::sleep(Duration::from_mins(1)).await;
+                }
+                let keys: Vec<String> = ids.iter().filter_map(|i| i.openalex.clone()).collect();
+                self.asked.lock().unwrap().push(keys.clone());
+                let known = [
+                    ("W1000003", "10.5555/national", "573", vec![]),
+                    (
+                        "W1000004",
+                        "10.5555/poverty",
+                        "113",
+                        vec!["openalex:W9000002".to_owned()],
+                    ),
+                    ("W9000002", "10.5555/review", "139", vec![]),
+                ];
+                let records = known
+                    .into_iter()
+                    .filter(|k| keys.iter().any(|asked| asked == k.0))
+                    .map(|(key, doi, volume, cites)| {
+                        let work = crate::model::Work {
+                            ids: Ids {
+                                openalex: Some(key.to_owned()),
+                                doi: Some(doi.to_owned()),
+                                ..Ids::default()
+                            },
+                            volume: Some(volume.to_owned()),
+                            ..crate::model::Work::default()
+                        };
+                        Record {
+                            cites,
+                            ..Record::new(SourceId::Crossref, work)
+                        }
+                    })
+                    .collect();
+                Ok(Found {
+                    records,
+                    ..Found::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn every_source_adds_what_it_knows_to_the_works_found() {
+        let publisher = Arc::new(Publisher {
+            asked: Mutex::new(Vec::new()),
+            slow: false,
+        });
+        let e = Engine::new(
+            Net::canned(Box::new(world)),
+            vec![
+                Arc::new(OpenAlex),
+                Arc::clone(&publisher) as Arc<dyn Source>,
+            ],
+            None,
+        );
+        let told = Mutex::new(Vec::new());
+        let run = e
+            .search(
+                &Request::new(&["ada", "example", "growth", "mindset"]),
+                &|p| told.lock().unwrap().push(p),
+            )
+            .await
+            .unwrap();
+        // The order is the same as with one source: the founding papers lead.
+        let years: Vec<i32> = run
+            .items
+            .iter()
+            .filter(|i| i.list == List::Main)
+            .map(|i| i.work.year.unwrap())
+            .collect();
+        assert_eq!(years, [1988, 2007, 2019, 2020, 2016]);
+        // The work of 2019 carries the publisher's facts beside the first source's.
+        let national = run
+            .items
+            .iter()
+            .find(|i| i.work.year == Some(2019))
+            .unwrap();
+        assert_eq!(national.work.ids.doi.as_deref(), Some("10.5555/national"));
+        assert_eq!(national.work.volume.as_deref(), Some("573"));
+        let from = |part: &str| {
+            national
+                .work
+                .origin
+                .iter()
+                .find(|o| o.part == part)
+                .map(|o| o.source)
+        };
+        assert_eq!(from("volume"), Some(SourceId::Crossref));
+        assert_eq!(from("title"), Some(SourceId::OpenAlex));
+        // The publisher's list of references counts: the review is now cited by three of the
+        // three works on the topic, where the first source alone knew of two.
+        let review = run
+            .items
+            .iter()
+            .find(|i| i.list == List::Near && i.work.year == Some(2013))
+            .unwrap();
+        assert_eq!(review.why.by_seeds, 3);
+        assert_eq!(review.work.ids.doi.as_deref(), Some("10.5555/review"));
+        // First the works on the topic were looked up, then the cited works that were missing,
+        // then the rest of what is listed. No work was asked for twice, not even the ones this
+        // source does not know.
+        let asked = publisher.asked.lock().unwrap().clone();
+        assert_eq!(
+            asked,
+            [
+                vec!["W1000003", "W1000004", "W1000005"],
+                vec!["W9000001", "W9000002"],
+                vec!["W1000001", "W1000002"],
+            ]
+        );
+        assert_eq!(run.stats.answered, [SourceId::OpenAlex, SourceId::Crossref]);
+        assert!(told.lock().unwrap().iter().any(|p| matches!(
+            p,
+            Progress::Answered { source: SourceId::Crossref, about, .. }
+                if about == "more about the works on the topic"
+        )));
+        assert_eq!(run.notes, Vec::<String>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_source_that_is_slow_to_add_details_is_left_out_and_named() {
+        let e = Engine::new(
+            Net::canned(Box::new(world)),
+            vec![
+                Arc::new(OpenAlex),
+                Arc::new(Publisher {
+                    asked: Mutex::new(Vec::new()),
+                    slow: true,
+                }),
+            ],
+            None,
+        );
+        let started = tokio::time::Instant::now();
+        let run = e
+            .search(
+                &Request::new(&["ada", "example", "growth", "mindset"]),
+                &quiet,
+            )
+            .await
+            .unwrap();
+        // The lists are the same as without it, and the person is told once.
+        assert_eq!(run.items[0].work.year, Some(1988));
+        assert_eq!(run.items.len(), 7);
+        assert!(run.items.iter().all(|i| i.work.volume.is_none()));
+        assert_eq!(
+            run.notes,
+            [
+                "Crossref did not answer: it took longer than 8 s. Its details are missing from the works listed."
+            ]
+        );
+        assert_eq!(run.stats.answered, [SourceId::OpenAlex]);
+        assert!(
+            started.elapsed() < Duration::from_secs(9),
+            "one slow source costs its waiting time once: {:?}",
+            started.elapsed()
+        );
+
+        // A thorough run waits for it.
+        let mut thorough = Request::new(&["ada", "example", "growth", "mindset"]);
+        thorough.thorough = true;
+        let run = e.search(&thorough, &quiet).await.unwrap();
+        assert!(run.items.iter().any(|i| i.work.volume.is_some()));
+        assert_eq!(run.notes, Vec::<String>::new());
     }
 
     #[tokio::test]

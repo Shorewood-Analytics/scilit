@@ -44,6 +44,16 @@ pub struct Entry {
     pub routes: Vec<Route>,
 }
 
+impl Entry {
+    /// Whether nothing is left here, because a later answer showed this to be the same work as
+    /// another entry, which now holds everything. The place stays, so that places given out
+    /// before remain valid.
+    #[must_use]
+    pub fn is_gone(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
 /// The works gathered in one run, without duplicates.
 #[derive(Debug, Clone, Default)]
 pub struct Pool {
@@ -59,10 +69,16 @@ impl Pool {
         &self.entries
     }
 
-    /// How many works there are.
+    /// How many places there are. A place can be empty: see [`Entry::is_gone`].
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// How many works there are.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.entries.iter().filter(|e| !e.is_gone()).count()
     }
 
     /// Whether there are none.
@@ -97,6 +113,26 @@ impl Pool {
             None => entry.records.push(record),
         }
         entry.work = join(&entry.records);
+        // A record can carry identifiers of two entries: one service knew the work by its DOI
+        // and another by its PubMed number, and this record has both. Then they are one work.
+        let others: BTreeSet<usize> = entry
+            .work
+            .ids
+            .keys()
+            .iter()
+            .filter_map(|k| self.by_key.get(k).copied())
+            .filter(|&other| other != at)
+            .collect();
+        for other in others {
+            if !self.entries[other]
+                .work
+                .ids
+                .conflicts(&self.entries[at].work.ids)
+            {
+                self.fold(other, at);
+            }
+        }
+        let entry = &self.entries[at];
         for key in entry.work.ids.keys() {
             self.by_key.insert(key, at);
         }
@@ -108,6 +144,31 @@ impl Pool {
             }
         }
         at
+    }
+
+    /// Moves everything known at `from` to `into`, and leaves `from` empty.
+    fn fold(&mut self, from: usize, into: usize) {
+        let gone = std::mem::take(&mut self.entries[from]);
+        for key in gone.work.ids.keys() {
+            self.by_key.insert(key, into);
+        }
+        for places in self.by_title.values_mut() {
+            places.retain(|&p| p != from);
+        }
+        let entry = &mut self.entries[into];
+        for record in gone.records {
+            let same = |r: &Record| r.source == record.source && r.work.ids == record.work.ids;
+            if !entry.records.iter().any(same) {
+                entry.records.push(record);
+            }
+        }
+        entry.cites.extend(gone.cites);
+        for route in gone.routes {
+            if !entry.routes.contains(&route) {
+                entry.routes.push(route);
+            }
+        }
+        entry.work = join(&entry.records);
     }
 
     /// Notes one more way in which the work at `at` was found.
@@ -472,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_that_bridges_two_identifiers_lands_on_the_first() {
+    fn a_record_that_bridges_two_entries_makes_them_one() {
         let mut pool = Pool::default();
         let mut a = record(
             SourceId::OpenAlex,
@@ -502,6 +563,73 @@ mod tests {
         both.work.ids.openalex = Some("W1".into());
         assert_eq!(pool.add(both, None), 0);
         assert_eq!(pool.find("doi:10.1/z"), Some(0));
+        assert_eq!(pool.count(), 2, "nothing links the second work yet");
+
+        // A service that knows the first work by both its OpenAlex key and the PubMed number
+        // that stood alone: the two entries are one work.
+        let mut c = record(
+            SourceId::PubMed,
+            None,
+            "A third title for the lone work",
+            1999,
+            "E F",
+        );
+        c.work.ids.pmid = Some("77".into());
+        c.cites = vec!["doi:10.5/cited".into()];
+        let lone = pool.add(c, Some(Route::Named));
+        assert_eq!(lone, 2);
+        let mut link = record(
+            SourceId::EuropePmc,
+            Some("10.1/z"),
+            "First title of a work here",
+            2001,
+            "A B",
+        );
+        link.work.ids.pmid = Some("77".into());
+        let at = pool.add(link, None);
+        assert_eq!(at, 0);
+        assert_eq!(pool.count(), 2);
+        assert!(pool.entries()[2].is_gone());
+        assert_eq!(pool.find("pmid:77"), Some(0));
+        let joined = &pool.entries()[0];
+        assert_eq!(joined.records.len(), 4);
+        assert!(joined.cites.contains("doi:10.5/cited"));
+        assert_eq!(joined.routes, [Route::Named]);
+        assert_eq!(joined.work.ids.pmid.as_deref(), Some("77"));
+    }
+
+    #[test]
+    fn an_index_that_says_review_beats_a_publisher_that_says_article() {
+        let mut publisher = record(SourceId::Crossref, Some("10.1/r"), "A survey", 2020, "A B");
+        publisher.work.kind = Kind::Article;
+        let mut index = record(SourceId::PubMed, Some("10.1/r"), "A survey", 2020, "A B");
+        index.work.kind = Kind::Review;
+        index.work.types = vec!["Review".into(), "Systematic Review".into()];
+        index.work.headings = vec![Heading {
+            term: "Multiple Sclerosis".into(),
+            major: false,
+            aspects: vec!["immunology".into()],
+        }];
+        let mut other = record(SourceId::EuropePmc, Some("10.1/r"), "A survey", 2020, "A B");
+        other.work.types = vec!["review".into()];
+        other.work.headings = vec![Heading {
+            term: "multiple sclerosis".into(),
+            major: true,
+            aspects: vec!["Immunology".into(), "drug therapy".into()],
+        }];
+        other.work.related = vec![crate::model::Related {
+            is: crate::model::Relation::Preprint,
+            key: "doi:10.1101/x".into(),
+        }];
+        let work = join(&[publisher, index, other]);
+        assert_eq!(work.kind, Kind::Review);
+        let kind = work.origin.iter().find(|o| o.part == "kind").unwrap();
+        assert_eq!(kind.source, SourceId::PubMed);
+        assert_eq!(work.types, ["Review", "Systematic Review"]);
+        assert_eq!(work.headings.len(), 1);
+        assert!(work.headings[0].major);
+        assert_eq!(work.headings[0].aspects, ["immunology", "drug therapy"]);
+        assert_eq!(work.related.len(), 1);
     }
 
     #[test]

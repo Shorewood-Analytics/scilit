@@ -75,6 +75,12 @@ pub trait Source: Send + Sync {
     /// Whether the source can be asked for `what`.
     fn can(&self, what: Can) -> bool;
 
+    /// Whether the source could look a work up by one of these identifiers. A publisher's index
+    /// knows works by DOI only, a catalogue of books by ISBN. Nothing is sent to find this out.
+    fn knows(&self, _ids: &Ids) -> bool {
+        true
+    }
+
     /// People whose name fits the typed words, best first.
     fn people<'a>(&'a self, _net: &'a Net, _typed: &'a str) -> Fut<'a, Vec<AuthorHit>> {
         Box::pin(async { Ok(Vec::new()) })

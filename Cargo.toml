@@ -33,8 +33,9 @@ tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "rt-multi-t
 unicode-normalization = "0.1.26"
 
 [dev-dependencies]
-# The tests of the network layer run a small server on this computer.
-tokio = { version = "1.54.2", features = ["net"] }
+# The tests of the network layer run a small server on this computer, and the tests of time
+# limits run on a clock that the test moves.
+tokio = { version = "1.54.2", features = ["net", "test-util"] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

@@ -72,20 +72,20 @@ impl Service {
     }
 
     /// The shortest time between the starts of two requests, in milliseconds, without and with a
-    /// key. These follow what each service publishes: OpenAlex 10 a second (30 with a key), NCBI 3
-    /// a second (10 with a key), Crossref 1 a second on its public pool. iCite publishes no limit
-    /// and is asked as gently as NCBI's other services.
+    /// key. Each stays under what the service publishes: OpenAlex 10 a second (asked 5 a second
+    /// here, 20 with a key), NCBI 3 a second (10 with a key), Crossref 1 list a second on its
+    /// public pool, Open Library 1 a second. iCite publishes no limit and is asked less than
+    /// twice a second.
     #[must_use]
     pub fn gap_ms(self, keyed: bool) -> u64 {
         match (self, keyed) {
-            (Self::OpenAlex, false) => 125,
+            (Self::OpenAlex, false) => 200,
             (Self::OpenAlex, true) => 50,
-            (Self::Crossref, false) => 1050,
-            (Self::Crossref, true)
-            | (Self::PubMed, false)
-            | (Self::OpenLibrary | Self::ICite, _) => 350,
+            (Self::Crossref, false) | (Self::OpenLibrary, _) => 1050,
+            (Self::Crossref, true) | (Self::PubMed, false) => 350,
             (Self::PubMed, true) => 110,
             (Self::EuropePmc, _) => 140,
+            (Self::ICite, _) => 600,
         }
     }
 
@@ -96,8 +96,7 @@ impl Service {
             Self::OpenAlex => 6,
             Self::EuropePmc => 4,
             Self::PubMed => 3,
-            Self::ICite => 2,
-            Self::Crossref | Self::OpenLibrary => 1,
+            Self::Crossref | Self::OpenLibrary | Self::ICite => 1,
         }
     }
 }
