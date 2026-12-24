@@ -1,5 +1,5 @@
 [workspace]
-members = ["server"]
+members = ["server", "wasm"]
 default-members = ["."]
 
 [package]
@@ -74,3 +74,12 @@ wasm-bindgen-futures = "0.4.80"
 [profile.release]
 lto = "thin"
 codegen-units = 4
+
+# For the web page: as small as possible, because every visitor has to load it.
+[profile.release-wasm]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "none" # wasm-bindgen and wasm-opt need a section that stripping removes; they strip the rest

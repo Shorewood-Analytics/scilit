@@ -2,7 +2,7 @@
 
 Find, connect and organise scholarly literature, from one Rust library and one command, `lit`.
 
-> **State: first version of the core.** The library and the command work and are tested. The web server, the browser build, benchmarks and the full manual follow on this branch.
+> **State: first version of the core.** The library, the command and the page for a browser work and are tested. The web server, benchmarks and the full manual follow on this branch.
 
 ## What it does
 
@@ -32,6 +32,20 @@ lit read paper.pdf            # sends nothing
 lit profile set services pubmed, europe pmc   # from now on both are asked
 lit help
 ```
+
+## In a web page
+
+`wasm/` holds a page that works by itself, without a server or an account. It searches the services that a web page may ask, follows citations one step, shows where a PDF or an article in XML cites each of its references, and takes in and writes lists of references. Files that a person opens there stay on their computer.
+
+```sh
+wasm/build.sh        # says which tools it needs and how to get them
+node wasm/test.mjs   # opens the results in a browser and sends nothing
+```
+
+- `wasm/lit.html` is the page in one file, for opening from disk or for a plugin.
+- `wasm/site/` is the same for a web server or a ChatGPT site. A content security policy there has to allow what the one at the top of `wasm/page/index.html` allows.
+
+The page knows less than `lit`: it adds no synonyms to a search, does not know the Retraction Watch list, and keeps nothing after it is closed.
 
 ## Test
 
