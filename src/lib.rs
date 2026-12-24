@@ -19,6 +19,7 @@
 //! | [`db`]      | PostgreSQL: storage, bulk loading, projects, screening                    | no  |
 //! | [`index`]   | The local search index                                                    | no  |
 //! | [`library`] | Whole jobs: search, chain, read, check, import, load                      | no  |
+//! | [`words`]   | What all this has to say, for the terminal, for pages and for programs     | no  |
 //! | [`cli`]     | The `lit` command                                                         | no  |
 //!
 //! Three rules hold throughout:
@@ -7086,6 +7087,19 @@ pub mod query {
             });
             t.query = s.unwrap_or_default();
             t
+        }
+
+        /// The search as this service gets it.
+        pub fn for_service(&self, source: crate::model::Source) -> Translation {
+            use crate::model::Source;
+            match source {
+                Source::PubMed => self.to_pubmed(),
+                Source::EuropePmc => self.to_europepmc(),
+                Source::OpenAlex => self.to_openalex(),
+                Source::SemanticScholar => self.to_semantic_scholar(),
+                Source::Trials => self.to_trials(),
+                _ => self.to_words(),
+            }
         }
 
         /// Only the words, for services that rank by likeness and ignore AND, OR and NOT, such as Crossref.
@@ -15731,8 +15745,7 @@ CREATE VIEW lit.paper AS
         async fn on_papers(&self, sql: &str, ids: &[i32], more: &[&(dyn ToSql + Sync)]) -> Result<u64> {
             let mut c = self.client().await?;
             let t = c.transaction().await.map_err(fail)?;
-            t.batch_execute(STILL).await.map_err(fail)?;
-            let ids = renumbered(ids, &moved(&*t, own(ids.iter().copied())).await?);
+            let ids = held(&t, ids).await?;
             let mut p: Vec<&(dyn ToSql + Sync)> = vec![&ids];
             p.extend(more);
             let n = t.execute(sql, &p).await.map_err(fail)?;
@@ -15752,6 +15765,12 @@ CREATE VIEW lit.paper AS
         pub async fn current(&self, ids: &[i32]) -> Result<Vec<i32>> {
             Ok(renumbered(ids, &self.moved(ids.iter().copied()).await?))
         }
+    }
+
+    /// The numbers that these papers have now. They stay so until the transaction ends.
+    async fn held(t: &deadpool_postgres::Transaction<'_>, ids: &[i32]) -> Result<Vec<i32>> {
+        t.batch_execute(STILL).await.map_err(fail)?;
+        Ok(renumbered(ids, &moved(&**t, own(ids.iter().copied())).await?))
     }
 
     // ---- papers --------------------------------------------------------------------------------------
@@ -17482,6 +17501,12 @@ CREATE VIEW lit.paper AS
                        AND EXISTS (SELECT FROM lit.item i WHERE i.project_id = p.id AND i.work_id = ANY($1)) ORDER BY key";
             Ok(self.rows(sql, &[&self.current(works).await?]).await?.iter().map(|r| r.get(0)).collect())
         }
+        /// Those of these papers that belong to a private project.
+        pub async fn private_papers(&self, works: &[i32]) -> Result<Vec<i32>> {
+            let sql =
+                "SELECT DISTINCT work_id FROM lit.item i JOIN lit.project p ON p.id = i.project_id WHERE p.private AND i.work_id = ANY($1)";
+            Ok(self.rows(sql, &[&self.current(works).await?]).await?.iter().map(|r| r.get(0)).collect())
+        }
         /// Papers of a project with where they stand, in the order they were added.
         pub async fn items(&self, project: i32) -> Result<Vec<Item>> {
             let sql = format!(
@@ -17534,8 +17559,7 @@ CREATE VIEW lit.paper AS
             }
             let mut c = self.client().await?;
             let t = c.transaction().await.map_err(fail)?;
-            t.batch_execute(STILL).await.map_err(fail)?;
-            let ids = renumbered(ids, &moved(&*t, own(ids.iter().copied())).await?);
+            let ids = held(&t, ids).await?;
             let mut j = Judged::default();
             if stage == Stage::FullText && verdict != Verdict::Waiting {
                 let sql = "INSERT INTO lit.decision (project_id, work_id, who, stage, verdict, settles, reason)
@@ -17564,6 +17588,13 @@ CREATE VIEW lit.paper AS
                        ORDER BY i.added, i.work_id LIMIT $4";
             let rows = self.rows(sql, &[&project, &(stage as i16), &self.who, &limit]).await?;
             Ok(rows.iter().map(|r| r.get(0)).collect())
+        }
+        /// Reasons that this person gave for excluding papers of a project, the most frequent ones first.
+        pub async fn reasons(&self, project: i32, stage: Stage) -> Result<Vec<String>> {
+            let sql =
+                "SELECT min(reason) FROM lit.decision WHERE project_id = $1 AND stage = $2 AND who = $3 AND verdict = 2 AND reason <> ''
+                       GROUP BY lower(reason) ORDER BY count(*) DESC, 1 LIMIT 20";
+            Ok(self.rows(sql, &[&project, &(stage as i16), &self.who]).await?.iter().map(|r| r.get(0)).collect())
         }
         /// Everything that was judged about a paper in a project, in order. What others said about a paper this person has
         /// still to judge is left out, and `true` is returned with it.
@@ -17647,12 +17678,18 @@ CREATE VIEW lit.paper AS
     }
 
     impl Db {
-        pub async fn add_note(&self, work: i32, project: Option<i32>, note: &str) -> Result<()> {
+        /// Writes a note on a paper and returns the number of the note.
+        pub async fn add_note(&self, work: i32, project: Option<i32>, note: &str) -> Result<i32> {
             if note.trim().is_empty() {
                 return Err(Error::input("The note is empty."));
             }
-            let sql = "INSERT INTO lit.note (work_id, project_id, who, text) SELECT i, $2, $3, $4 FROM unnest($1::int4[]) i";
-            self.on_papers(sql, &[work], &[&project, &self.who, &clean(note.trim().to_owned())]).await.map(|_| ())
+            let mut c = self.client().await?;
+            let t = c.transaction().await.map_err(fail)?;
+            let ids = held(&t, &[work]).await?;
+            let sql = "INSERT INTO lit.note (work_id, project_id, who, text) VALUES ($1, $2, $3, $4) RETURNING id";
+            let row = t.query_one(sql, &[&ids[0], &project, &self.who, &clean(note.trim().to_owned())]).await.map_err(fail)?;
+            t.commit().await.map_err(fail)?;
+            Ok(row.get(0))
         }
         pub async fn notes(&self, works: &[i32]) -> Result<Vec<Note>> {
             let sql = format!("SELECT id, work_id, who, {TIME}, text FROM lit.note WHERE work_id = ANY($1) ORDER BY id");
@@ -17841,9 +17878,17 @@ CREATE VIEW lit.paper AS
 
         /// Full texts of these papers, the newest first.
         pub async fn documents(&self, works: &[i32]) -> Result<Vec<Document>> {
+            self.documents_by("work_id = ANY($1)", &works).await
+        }
+        /// One full text by its number.
+        pub async fn document(&self, id: i32) -> Result<Document> {
+            let found = self.documents_by("id = $1", &id).await?.into_iter().next();
+            found.ok_or_else(|| Error::NotFound(format!("There is no full text with the number {id}.")))
+        }
+        async fn documents_by(&self, which: &str, of: &(dyn ToSql + Sync)) -> Result<Vec<Document>> {
             let sql = format!(
                 "SELECT id, work_id, source, origin, licence, pages, problems, {}, (SELECT count(*) FROM lit.listed l WHERE l.document_id = d.id),
-                 (SELECT count(cited) FROM lit.listed l WHERE l.document_id = d.id) FROM lit.document d WHERE work_id = ANY($1) ORDER BY id DESC",
+                 (SELECT count(cited) FROM lit.listed l WHERE l.document_id = d.id) FROM lit.document d WHERE {which} ORDER BY id DESC",
                 TIME.replace("(at", "(added")
             );
             let document = |r: &Row| Document {
@@ -17858,7 +17903,7 @@ CREATE VIEW lit.paper AS
                 references: r.get(8),
                 resolved: r.get(9),
             };
-            Ok(self.rows(&sql, &[&works]).await?.iter().map(document).collect())
+            Ok(self.rows(&sql, &[of]).await?.iter().map(document).collect())
         }
 
         /// A stored text with its reference list, and for each reference the paper it stands for.
@@ -24382,6 +24427,13 @@ pub mod library {
             (self.tell)(s);
         }
 
+        /// The same library in the hands of another person, under whose name everything is kept from now on.
+        pub fn as_person(&self, who: &str) -> Library {
+            let mut lib = self.clone();
+            lib.db.who = who.to_owned();
+            lib
+        }
+
         /// The search index. Call [`Library::sync`] first to have the newest papers in it.
         pub fn index(&self) -> &Index {
             &self.inner.index
@@ -24619,17 +24671,21 @@ pub mod library {
             )))
         }
 
+        /// Puts names together again, and finds out what a name alone stands for.
+        async fn meant(&self, words: &[String]) -> Result<Vec<String>> {
+            let words = rejoin(words);
+            let point = words.iter().any(|w| w.split(',').any(|w| is_pointer(&w.to_lowercase())));
+            Ok(if point || words.is_empty() { words } else { vec![self.named(&words.join(" ")).await?] })
+        }
+
         /// Finds the papers a person means. Understands the numbers of the last list (`3`, `2-5`, `all`), PubMed and
         /// PMC numbers, DOIs, trial numbers and links, and `project:Name`, `included:Name`, `excluded:Name`,
         /// `maybe:Name`, `waiting:Name`, `conflict:Name`, `tag:Name`, `run:12`, and `new:12` for what run 12 found that
-        /// earlier runs of the same search had not. `project:Name` leaves out what was excluded. `refs:3` stands for all that paper 3 cites, `citing:3` for all that cite it, as far as the library
-        /// knows. Papers that the library does not have are fetched, unless `project`, for which they are meant, is
-        /// private.
+        /// earlier runs of the same search had not. `project:Name` leaves out what was excluded. `refs:3` stands for all
+        /// that paper 3 cites, `citing:3` for all that cite it, as far as the library knows. Papers that the library does
+        /// not have are fetched, unless `project`, for which they are meant, is private.
         pub async fn pick(&self, words: &[String], project: Option<i32>) -> Result<Vec<i32>> {
-            let mut words = rejoin(words);
-            if !words.iter().any(|w| w.split(',').any(|w| is_pointer(&w.to_lowercase()))) && !words.is_empty() {
-                words = vec![self.named(&words.join(" ")).await?];
-            }
+            let words = self.meant(words).await?;
             let mut out: Vec<i32> = Vec::new();
             let mut wrong: Vec<String> = Vec::new();
             let mut last: Option<Vec<i32>> = None;
@@ -24639,9 +24695,9 @@ pub mod library {
                 Wanted(usize),
             }
             let mut parts: Vec<Part> = Vec::new();
-            for word in
-                words.iter().flat_map(|w| if w.contains("://") || w.contains(':') { vec![w.as_str()] } else { w.split(',').collect() })
-            {
+            // "pmid:1,pmid:2" is a list. The comma in "project:Heart, lung" is part of the name, and one in an address, too.
+            let several = |w: &str| !is_group(w) && !w.contains("://") && (!w.contains(':') || w.split(',').all(is_pointer));
+            for word in words.iter().flat_map(|w| if several(w) { w.split(',').collect() } else { vec![w.as_str()] }) {
                 let w = word.trim().trim_matches(['"', '“', '”']);
                 if w.is_empty() {
                     continue;
@@ -24744,6 +24800,36 @@ pub mod library {
             self.db.current(&out).await
         }
 
+        /// The papers a chain starts from. Each group such as `project:Name` is a set of its own, and all papers named one
+        /// by one are another.
+        pub async fn start(&self, words: &[String], project: Option<i32>) -> Result<Start> {
+            let (groups, single): (Vec<String>, Vec<String>) =
+                self.meant(words).await?.into_iter().partition(|w| Id::parse(w).is_none() && w.contains(':'));
+            let (mut s, mut typed) = (Start::default(), Vec::new());
+            for g in &groups {
+                s.sets.push(self.pick(std::slice::from_ref(g), project).await?);
+                let (kind, name) = self.spelt(g).await?;
+                typed.push(if name.contains(' ') { format!("{kind}:\"{name}\"") } else { format!("{kind}:{name}") });
+                s.names.push(format!("{kind}:{name}"));
+            }
+            if !single.is_empty() {
+                s.sets.push(self.pick(&single, project).await?);
+                s.names.push("the papers named one by one".to_owned());
+                typed.extend(single);
+            }
+            s.typed = typed.join(" ");
+            Ok(s)
+        }
+
+        /// A group with the name of its project as the person spells it, also when it was given by its number.
+        async fn spelt(&self, group: &str) -> Result<(String, String)> {
+            let (kind, name) = group.split_once(':').unwrap_or(("", group));
+            let kind = kind.trim().to_lowercase();
+            let of_project = kind == "project" || Verdict::parse(&kind).is_some();
+            let name = if of_project { self.db.project(name).await?.name } else { name.trim().to_owned() };
+            Ok((kind, name))
+        }
+
         /// Says what is meant by the words of [`Library::pick`], for messages.
         pub const GROUPS: [&str; 12] = GROUPS;
 
@@ -24795,6 +24881,16 @@ pub mod library {
         }
     }
 
+    /// Papers to start from. See [`Library::start`].
+    #[derive(Clone, Debug, Default)]
+    pub struct Start {
+        pub sets: Vec<Vec<i32>>,
+        /// What the sets are called.
+        pub names: Vec<String>,
+        /// All of it in one line, as it could be typed.
+        pub typed: String,
+    }
+
     /// Words before a colon that stand for several papers.
     const GROUPS: [&str; 12] =
         ["project", "included", "excluded", "maybe", "waiting", "conflict", "tag", "run", "search", "new", "refs", "citing"];
@@ -24812,14 +24908,14 @@ pub mod library {
     }
 
     /// Whether a word points to papers, not to a subject.
-    pub(crate) fn is_pointer(s: &str) -> bool {
+    pub fn is_pointer(s: &str) -> bool {
         let number = |s: &str| !s.is_empty() && s.len() < 9 && s.bytes().all(|b| b.is_ascii_digit());
         let s = s.trim().trim_matches(',');
         is_group(s) || s.trim_start_matches('#').split('-').all(number) || matches!(s, "last" | "all") || Id::parse(s).is_some()
     }
 
     /// Puts names of several words back together: `project:Heart editing` comes as two words when the quotes are left out.
-    pub(crate) fn rejoin(words: &[String]) -> Vec<String> {
+    pub fn rejoin(words: &[String]) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for w in words {
             match out.last_mut() {
@@ -27174,7 +27270,9 @@ pub mod words {
     use crate::chain::Linked;
     use crate::db::{Flow, Hit, Item, Judged, Retraction, Run, RunKind, Stats, Verdict, Vocabulary};
     use crate::ids::Id;
-    use crate::library::{Chain, Check, Checked, Coverage, Fetched, Imported, ReadText, Relative, Report, Row, Shown, Standing};
+    use crate::library::{
+        Chain, Chained, Check, Checked, Coverage, Fetched, Found, Imported, ReadText, Relative, Report, Row, Shown, Standing,
+    };
     use crate::model::{Kind, Source, Work};
     use crate::net::Sent;
     use crate::query::{Doc, Query};
@@ -27232,7 +27330,12 @@ pub mod words {
 
     /// Advice for the terminal, and what a page and a program are told in its place. What ends in a line break takes the
     /// rest of the line with it.
-    const ADVICE: [[&str; 3]; 28] = [
+    const ADVICE: [[&str; 3]; 29] = [
+        [
+            "add for example: --most 5000",
+            "put a larger number, such as 5000, into the field “Most citing papers to read for each paper”.",
+            "set \"most\" to a larger number, such as 5000.",
+        ],
         [
             "Add --offline to search your library alone, or --online to send",
             "Untick all services to search your library alone, or tick “Go online” to send",
@@ -27474,6 +27577,17 @@ pub mod words {
         v
     }
 
+    /// A stored full text in one line.
+    pub fn document(d: &crate::db::Document) -> String {
+        let list = many(d.references, "reference", "references");
+        format!("{} from {}, {} of {list} matched", d.id, d.origin, number(d.resolved))
+    }
+
+    /// One of the ways in which a paper was found.
+    pub fn route(r: &crate::db::Route) -> String {
+        format!("{} {}, \"{}\", number {}", run_name(r.run.kind).to_lowercase(), r.run.id, r.run.typed, r.place)
+    }
+
     // ---- why a paper is in a list --------------------------------------------------------------------
 
     /// Why the papers of a list are in it. See [`crate::library::Library::list`].
@@ -27607,6 +27721,46 @@ pub mod words {
 
     // ---- what was done -------------------------------------------------------------------------------
 
+    /// Notes, each marked as one.
+    pub fn notes(list: &[String]) -> impl Iterator<Item = Point> {
+        list.iter().map(|n| Point::new(format!("Note: {n}")))
+    }
+
+    /// How a search was read and what each service said to it.
+    pub fn found(f: &Found) -> Vec<Point> {
+        let more = perhaps(&f.perhaps).into_iter().chain(unconfirmed(f.unconfirmed.len()));
+        let mut out: Vec<Point> = notes(&f.notes).chain(f.reports.iter().map(report)).chain(more.map(Point::new)).collect();
+        if f.hits.is_empty() {
+            out.push(Point::new("Nothing was found."));
+        }
+        out
+    }
+
+    /// How far a chain that began with `own` papers has reached, and what may be missing. `only` is its filter.
+    pub fn chained(r: &Chained, own: usize, only: &str) -> Vec<Point> {
+        let mut out = vec![Point::new(format!("Started from {}. Their links lead to {}.", papers(own), papers(r.total)))];
+        if let Some(m) = r.matching {
+            out.push(Point::new(format!("{} of the {} compared match \"{only}\".", number(m), number(r.judged))));
+        }
+        out.extend(r.coverage.iter().map(coverage));
+        if r.coverage.iter().any(|c| c.notes.iter().any(|n| n.0.contains("the newest"))) {
+            out.push(Point::new("To read more of the long lists, add for example: --most 5000"));
+        }
+        out.extend(notes(&r.notes));
+        if !r.among.is_empty() {
+            let n = many(r.among.len(), "citation", "citations");
+            out.push(Point::new(format!("Among the papers you started from there {} {n}.", if r.among.len() == 1 { "is" } else { "are" })));
+        }
+        out
+    }
+
+    /// What a check brought to light, the papers without any notice last.
+    pub fn check(c: &Check) -> Vec<Point> {
+        let day = c.list_day.iter().map(|d| Point::new(format!("Checked against the Retraction Watch list of {d}.")));
+        let flagged = c.papers.iter().enumerate().filter(|(_, p)| !is_clean(p)).map(|(i, p)| checked(i + 1, p));
+        notes(&c.notes).chain(day).chain(flagged).chain(rest(c).into_iter().map(Point::new)).collect()
+    }
+
     /// What one service did with a search.
     pub fn report(r: &Report) -> Point {
         let own = r.name == "your library";
@@ -27658,8 +27812,8 @@ pub mod words {
 
     pub fn imported(r: &Imported) -> Vec<Point> {
         let first = format!("Read {} from {}, {} new to your library. Import {}.", papers(r.ids.len()), r.format, number(r.new), r.run.id);
-        let notes = r.notes.iter().map(|n| format!("Note: {n}"));
-        std::iter::once(first).chain(notes).chain(r.skipped.iter().map(|k| format!("Not used: {k}"))).map(Point::new).collect()
+        let skipped = r.skipped.iter().map(|k| Point::new(format!("Not used: {k}")));
+        std::iter::once(Point::new(first)).chain(notes(&r.notes)).chain(skipped).collect()
     }
 
     /// What was read from a full text. `name` is what its paper is called.
@@ -27694,7 +27848,14 @@ pub mod words {
             v.push(format!("Cited but not in the list: \"{what}\" in: {}", text::shorten(sentence, 160)));
         }
         v.extend(r.audit.problems.iter().chain(&r.notes).map(|n| format!("Note: {n}")));
-        Point::with(format!("Read: {}", r.origin), v)
+        v.extend(licence(&r.licence));
+        let mut p = Point::with(format!("Read: {}", r.origin), v);
+        for (nr, works) in &r.unsure {
+            let which = works.iter().map(|w| format!("{} {}", title(w), names(w)));
+            let how = format!("Reference {nr} fits several papers. Choose with: lit confirm {} {nr} <paper>", r.document);
+            p.under.push(Point::with(how, which));
+        }
+        p
     }
 
     /// The licence under which a full text can be used. PubMed Central calls "text mining only" TDM.
@@ -27709,11 +27870,7 @@ pub mod words {
     /// What became of a request for the full text of paper `id`, which is called `name`.
     pub fn fetched(id: i32, name: &str, f: &Fetched) -> Point {
         match f {
-            Fetched::Read(t) => {
-                let mut p = read(t, name);
-                p.under.extend(licence(&t.licence).map(Point::new));
-                p
-            }
+            Fetched::Read(t) => read(t, name),
             Fetched::Known(d) => Point::new(format!("{name}: your library has the text already, full text {d}.")),
             Fetched::NotOpen { why, addresses } => {
                 let try_it =
@@ -27918,7 +28075,8 @@ pub mod words {
         }
         let covered = r.detail.get("coverage").and_then(|c| serde_json::from_value::<Vec<Coverage>>(c.clone()).ok());
         out.extend(covered.iter().flatten().map(coverage));
-        out.extend(list("notes").iter().filter_map(Value::as_str).map(|n| Point::new(format!("Note: {n}"))));
+        let said: Vec<String> = list("notes").iter().filter_map(Value::as_str).map(str::to_owned).collect();
+        out.extend(notes(&said));
         out
     }
 }
@@ -27935,7 +28093,7 @@ pub mod cli {
     use crate::db::{Concept, Project, RunKind, Stage, Verdict};
     use crate::export::Format;
     use crate::ids::Id;
-    use crate::library::{self, Chain, Config, Fetched, Library, LoadPubMed, ReadText, Search, Tell, is_pointer, services};
+    use crate::library::{self, Chain, Config, Library, LoadPubMed, ReadText, Search, Tell, is_pointer, services};
     use crate::model::{Part, Source, Work};
     use crate::net::{Key, Net, Want};
     use crate::query::Order;
@@ -28613,10 +28771,11 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         Answer { json: json!({ "message": text.trim_end() }), text }
     }
 
+    fn written(points: &[Point]) -> String {
+        points.iter().map(Point::to_string).collect()
+    }
     fn notes(s: &mut String, notes: &[String]) {
-        for n in notes {
-            put!(s, "Note: {n}");
-        }
+        words::notes(notes).for_each(|n| s.push_str(&n.to_string()));
     }
 
     /// Writes to the standard output. A reader that has seen enough, such as `head`, is no error.
@@ -28927,14 +29086,9 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let sources = if self.lib.net.is_offline() && !self.lib.may_send { Vec::new() } else { sources };
             let found = self.lib.search(&Search { typed, sources, order, limit: a.most, within, into, strict: a.strict }).await?;
 
-            let mut s = String::new();
-            notes(&mut s, &found.notes);
-            found.reports.iter().for_each(|r| s.push_str(&words::report(r).to_string()));
+            let mut s = written(&words::found(&found));
             let ids: Vec<i32> = found.hits.iter().map(|h| h.id).collect();
-            words::perhaps(&found.perhaps).into_iter().chain(words::unconfirmed(found.unconfirmed.len())).for_each(|l| put!(s, "{l}"));
-            if ids.is_empty() {
-                s.push_str("Nothing was found.\n");
-            } else {
+            if !ids.is_empty() {
                 put!(s, "\n{}, search {}:\n", papers(ids.len()), found.run.id);
             }
             let why = Reasons::search(found.query.clone(), &found.hits, found.reports.len() > 2, a.places);
@@ -28953,14 +29107,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             notes(&mut s, &texts);
             let mut data = Vec::new();
             for source in sources {
-                let t = match source {
-                    Source::PubMed => q.to_pubmed(),
-                    Source::EuropePmc => q.to_europepmc(),
-                    Source::OpenAlex => q.to_openalex(),
-                    Source::SemanticScholar => q.to_semantic_scholar(),
-                    Source::Trials => q.to_trials(),
-                    _ => q.to_words(),
-                };
+                let t = q.for_service(*source);
                 put!(
                     s,
                     "\n{} would get:\n   {}",
@@ -29002,16 +29149,9 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
 
         async fn chain(&self, a: ChainArgs) -> Result<Answer> {
             let into = self.project_id(&a.to).await?;
-            let (groups, single): (Vec<String>, Vec<String>) =
-                library::rejoin(&a.papers).into_iter().partition(|w| Id::parse(w).is_none() && w.contains(':'));
-            let mut sets = Vec::new();
-            let mut names = groups.clone();
-            for g in &groups {
-                sets.push(self.pick(std::slice::from_ref(g), into).await?);
-            }
-            if !single.is_empty() {
-                sets.push(self.pick(&single, into).await?);
-                names.push("the papers named one by one".to_owned());
+            let library::Start { sets, names, .. } = self.lib.start(&a.papers, into).await?;
+            if sets.iter().all(Vec::is_empty) {
+                return Err(Error::input("Name at least one paper, for example by its number in the last list."));
             }
             let sources = match &a.services {
                 Some(s) => services(s, &Net::LINKING)?,
@@ -29033,18 +29173,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             };
             let own: BTreeSet<i32> = ask.sets.iter().flatten().copied().collect();
             let r = self.lib.chain(&ask).await?;
-            let mut s = format!("Started from {}. Their links lead to {}.\n", papers(own.len()), papers(r.total));
-            if let Some(m) = r.matching {
-                put!(s, "{} of the {} compared match \"{}\".", number(m), number(r.judged), a.only);
-            }
-            r.coverage.iter().for_each(|c| s.push_str(&words::coverage(c).to_string()));
-            if r.coverage.iter().any(|c| c.notes.iter().any(|n| n.0.contains("the newest"))) {
-                s.push_str("To read more of the long lists, add for example: --most 5000\n");
-            }
-            notes(&mut s, &r.notes);
-            if !r.among.is_empty() {
-                put!(s, "Among the papers you started from there are {}.", many(r.among.len(), "citation", "citations"));
-            }
+            let mut s = written(&words::chained(&r, own.len(), &a.only));
             if !r.list.is_empty() {
                 put!(s, "\nThe {} most promising, chain {}:\n", number(r.list.len()), r.run.id);
             }
@@ -29214,13 +29343,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
 
         /// What was read from a full text, in a few lines.
         async fn text_report(&self, r: &ReadText) -> Result<String> {
-            let mut s = words::read(r, &self.called(r.work).await?).to_string();
-            words::licence(&r.licence).into_iter().for_each(|l| put!(s, "   {l}"));
-            for (nr, works) in &r.unsure {
-                put!(s, "   Reference {nr} fits several papers. Choose with: lit confirm {} {nr} <paper>", r.document);
-                works.iter().for_each(|w| put!(s, "      {} {}", title(w), names(w)));
-            }
-            Ok(s)
+            Ok(words::read(r, &self.called(r.work).await?).to_string())
         }
 
         async fn fetch(&self, words: &[String]) -> Result<Answer> {
@@ -29228,10 +29351,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
             let r = self.lib.fetch_texts(&ids).await?;
             let mut s = String::new();
             for (id, f) in &r {
-                match f {
-                    Fetched::Read(t) => s.push_str(&self.text_report(t).await?),
-                    _ => s.push_str(&words::fetched(*id, &self.called(*id).await?, f).to_string()),
-                }
+                s.push_str(&words::fetched(*id, &self.called(*id).await?, f).to_string());
             }
             Ok(Answer { json: json!(r), text: s })
         }
@@ -29263,14 +29383,7 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
                 }
             };
             let c = self.lib.check(&ids, self.online).await?;
-            notes(&mut s, &c.notes);
-            if let Some(d) = &c.list_day {
-                put!(s, "Checked against the Retraction Watch list of {d}.");
-            }
-            for (i, p) in c.papers.iter().enumerate().filter(|(_, p)| !words::is_clean(p)) {
-                put!(s, "\n{}", words::checked(i + 1, p).to_string().trim_end());
-            }
-            put!(s, "\n{}", words::rest(&c).join("\n"));
+            s.push_str(&written(&words::check(&c)));
             Ok(Answer { json: json!(c), text: s })
         }
 
@@ -29719,18 +29832,8 @@ lit load pubmed                       all of PubMed: about 40 million papers, so
         x.notes
             .iter()
             .for_each(|n| line("Note", format!("{} ({}, {}; delete with: lit note delete {})", n.text, n.who, when(&n.at), n.id)));
-        x.documents.iter().for_each(|d| {
-            line(
-                "Full text",
-                format!("{} from {}, {} of {} matched", d.id, d.origin, number(d.resolved), many(d.references, "reference", "references")),
-            )
-        });
-        let found: Vec<String> = x
-            .routes
-            .iter()
-            .rev()
-            .map(|r| format!("{} {}, \"{}\", number {}", run_name(r.run.kind).to_lowercase(), r.run.id, r.run.typed, r.place))
-            .collect();
+        x.documents.iter().for_each(|d| line("Full text", words::document(d)));
+        let found: Vec<String> = x.routes.iter().rev().map(words::route).collect();
         found.iter().take(5).for_each(|f| line("Found by", f.clone()));
         line("Found by", if found.len() > 5 { format!("{} more", number(found.len() - 5)) } else { String::new() });
         if x.work.has_abstract() {
