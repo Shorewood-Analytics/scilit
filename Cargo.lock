@@ -1479,6 +1479,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "litgraph-wasm"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "js-sys",
+ "litgraph",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"

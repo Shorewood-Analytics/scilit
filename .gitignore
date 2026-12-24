@@ -1,3 +1,5 @@
 /target
 /server/target
 /wasm/target
+/wasm/site
+/wasm/lit.html

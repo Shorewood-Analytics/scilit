@@ -293,7 +293,7 @@ details[open] {
   font-size: 1.1rem;
   margin: 0 0 0.3rem;
 }
-.papers a {
+.papers a:not(.big) {
   display: inline-block;
   padding: 0.3rem 0;
 }
