@@ -623,11 +623,7 @@ impl View {
         Reading {
             words: request.words.clone(),
             author: self.who.as_ref().and_then(|w| w.hits.first().cloned()),
-            author_words: self
-                .who
-                .as_ref()
-                .map(|w| w.typed.clone())
-                .unwrap_or_default(),
+            author_words: self.who.as_ref().map_or_default(|w| w.typed.clone()),
             topic: self.topic.clone(),
             named: draft.named.clone(),
         }
@@ -1018,7 +1014,7 @@ mod tests {
             .search(&Request::new(&["ada", "example", "zebrafish"]), &quiet)
             .await
             .unwrap();
-        assert!(run.items.is_empty());
+        assert_eq!(run.items, []);
         assert_eq!(run.reading.author, None);
         assert_eq!(run.reading.topic.text, "ada example zebrafish");
         assert!(

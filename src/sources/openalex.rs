@@ -439,16 +439,12 @@ fn work(v: &Value) -> Option<Record> {
             Some(Venue {
                 name: string(s, "display_name")?,
                 short: None,
-                issn: s
-                    .get("issn")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                issn: s.get("issn").and_then(Value::as_array).map_or_default(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                }),
             })
         }),
         volume: part("volume"),
@@ -472,14 +468,13 @@ fn work(v: &Value) -> Option<Record> {
     let cites = v
         .get("referenced_works")
         .and_then(Value::as_array)
-        .map(|a| {
+        .map_or_default(|a| {
             a.iter()
                 .filter_map(Value::as_str)
                 .filter_map(ids::openalex_work)
                 .map(|w| format!("openalex:{w}"))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     Some(Record {
         source: SourceId::OpenAlex,
         work,
@@ -758,7 +753,7 @@ mod tests {
             orcid("https://orcid.org/0000-0002-1825-009x").as_deref(),
             Some("0000-0002-1825-009X")
         );
-        assert!(people(&json!({"results": "no"})).is_empty());
+        assert_eq!(people(&json!({"results": "no"})), []);
     }
 
     #[test]
@@ -826,14 +821,11 @@ mod tests {
             hits: vec![],
             ..who
         };
-        assert!(
-            OpenAlex
-                .by_author(&net, &nobody, &Topic::default(), 10)
-                .await
-                .unwrap()
-                .records
-                .is_empty()
-        );
+        let none = OpenAlex
+            .by_author(&net, &nobody, &Topic::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(none.records, []);
     }
 
     #[tokio::test]
@@ -881,14 +873,8 @@ mod tests {
             filters,
             ["doi:10.1000/b", "openalex:W1111111|W2222222", "pmid:77"]
         );
-        assert!(OpenAlex.by_ids(&net, &[]).await.unwrap().records.is_empty());
-        assert!(
-            OpenAlex
-                .citing(&net, &[Ids::default()], 10)
-                .await
-                .unwrap()
-                .records
-                .is_empty()
-        );
+        assert_eq!(OpenAlex.by_ids(&net, &[]).await.unwrap().records, []);
+        let none = OpenAlex.citing(&net, &[Ids::default()], 10).await.unwrap();
+        assert_eq!(none.records, []);
     }
 }

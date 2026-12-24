@@ -845,7 +845,7 @@ mod tests {
             let e = net.text(Service::OpenAlex, path, &[]).await.unwrap_err();
             assert!(matches!(e, Error::Usage(_)), "{path}: {e}");
         }
-        assert!(net.sent().is_empty());
+        assert_eq!(net.sent(), []);
         assert!(ALL.iter().all(|s| s.base().starts_with("https://")));
     }
 }

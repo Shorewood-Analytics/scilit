@@ -274,8 +274,7 @@ impl Reading {
         let mut first = s.chars();
         first
             .next()
-            .map(|c| c.to_uppercase().collect::<String>() + first.as_str())
-            .unwrap_or_default()
+            .map_or_default(|c| c.to_uppercase().collect::<String>() + first.as_str())
     }
 }
 
@@ -382,7 +381,7 @@ mod tests {
             person_spans(&read(&["dweck"]).units).is_empty(),
             "one word is never guessed"
         );
-        assert!(person_spans(&[]).is_empty());
+        assert_eq!(person_spans(&[]), []);
     }
 
     #[test]

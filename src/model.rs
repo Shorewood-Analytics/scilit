@@ -409,10 +409,7 @@ impl Work {
     /// The folded family name of the first author, for telling works apart.
     #[must_use]
     pub fn first_family(&self) -> String {
-        self.authors
-            .first()
-            .map(Person::family_key)
-            .unwrap_or_default()
+        self.authors.first().map_or_default(Person::family_key)
     }
 
     /// The authors as a short list: "Dweck & Leggett", "Blackwell et al.".

@@ -382,6 +382,6 @@ mod tests {
             [2019, 2020],
             "older works still count as citations but are not listed"
         );
-        assert!(rank(&Pool::default(), &recent, &all).main.is_empty());
+        assert_eq!(rank(&Pool::default(), &recent, &all).main, []);
     }
 }

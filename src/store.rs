@@ -609,7 +609,7 @@ fn file(
             work.title,
             authors.join("; "),
             work.summary.as_deref().unwrap_or_default(),
-            work.venue.as_ref().map(|v| v.name.as_str()).unwrap_or_default()
+            work.venue.as_ref().map_or_default(|v| v.name.as_str())
         ],
     )
     .map_err(&write)?;
@@ -905,7 +905,7 @@ mod tests {
         ] {
             let _ = store.find(odd, 10).unwrap();
         }
-        assert!(titles("nothingatall").is_empty());
+        assert_eq!(titles("nothingatall"), [] as [String; 0]);
     }
 
     #[test]

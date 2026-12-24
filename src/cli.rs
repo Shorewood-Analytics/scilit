@@ -229,7 +229,6 @@ fn say(mut to: impl std::io::Write, text: &str) {
 
 /// Runs the command line and gives the exit code: 0 when it worked, 1 when something failed,
 /// 2 when the command could not be understood.
-#[must_use]
 pub fn main() -> ExitCode {
     let args = match Args::try_parse_from(
         std::iter::once("lit".to_owned()).chain(route(&typed_words())),
@@ -615,8 +614,7 @@ fn capital(text: &str) -> String {
     let mut chars = text.chars();
     chars
         .next()
-        .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
-        .unwrap_or_default()
+        .map_or_default(|c| c.to_uppercase().collect::<String>() + chars.as_str())
 }
 
 /// One way a work was found, in words.
@@ -677,7 +675,7 @@ pub fn full(item: &Item) -> String {
         (None, Some(year)) => line("Year", &year.to_string()),
         (None, None) => {}
     }
-    let mut place = w.venue.as_ref().map(|v| v.name.clone()).unwrap_or_default();
+    let mut place = w.venue.as_ref().map_or_default(|v| v.name.clone());
     if let Some(v) = &w.volume {
         let _ = write!(place, ", {v}");
         if let Some(i) = &w.issue {
@@ -701,9 +699,7 @@ pub fn full(item: &Item) -> String {
     line("Link", &w.link().unwrap_or_default());
     line(
         "Cited by",
-        &w.cited_by
-            .map(|n| thousands(u64::from(n)))
-            .unwrap_or_default(),
+        &w.cited_by.map_or_default(|n| thousands(u64::from(n))),
     );
     for c in &w.copies {
         let open = if c.open {
@@ -711,11 +707,7 @@ pub fn full(item: &Item) -> String {
         } else {
             "may need a subscription"
         };
-        let licence = c
-            .licence
-            .as_ref()
-            .map(|l| format!(", {l}"))
-            .unwrap_or_default();
+        let licence = c.licence.as_ref().map_or_default(|l| format!(", {l}"));
         line("Copy", &format!("{} ({open}{licence})", c.url));
     }
     for r in &item.routes {

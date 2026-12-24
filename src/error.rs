@@ -15,7 +15,7 @@ pub enum Error {
     #[error("{service} refused the request (HTTP {status})")]
     Refused { service: String, status: u16 },
     /// A service asked for fewer requests. `wait` is in seconds, when it said how long.
-    #[error("{service} asks for fewer requests{}", wait.map(|s| format!(" and a pause of {s} s")).unwrap_or_default())]
+    #[error("{service} asks for fewer requests{}", wait.map_or_default(|s| format!(" and a pause of {s} s")))]
     Limited { service: String, wait: Option<u64> },
     /// Every source that was asked failed. The text says how each one failed.
     #[error("None of the sources answered. {0}")]
