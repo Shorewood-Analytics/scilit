@@ -120,9 +120,31 @@ fn reads_untidy_files_and_reports_what_it_could_not() {
 
     let ids = read(b"PMID: 111111\n10.1000/abc\nPMC55\n").unwrap();
     assert_eq!((ids.format, ids.works.len()), ("a list of identifiers", 3));
+    assert!(ids.skipped.is_empty());
     assert!(read(b"nothing useful").is_err());
     assert!(read(b"").is_err());
     assert!(read(b"{\"broken\"").is_err());
+}
+
+#[test]
+fn lists_of_identifiers_lose_nothing_in_silence() {
+    let found = |s: &str| -> Vec<String> { read(s.as_bytes()).unwrap().works.iter().map(|w| w.ids.best().unwrap().to_string()).collect() };
+    // Numbers of all kinds, one in a line or side by side.
+    assert_eq!(found("31903912\n10.1000/a\nPMC55\n31903912\n"), ["pmid:31903912", "doi:10.1000/a", "PMC55"]);
+    assert_eq!(found("31903912, 10.1000/a; PMC55"), ["pmid:31903912", "doi:10.1000/a", "PMC55"]);
+    assert_eq!(found("PMID 31903912, 10.1000/a"), ["pmid:31903912", "doi:10.1000/a"]);
+    assert_eq!(found("3190 3912\n10.1000/a"), ["pmid:31903912", "doi:10.1000/a"], "a dictated number comes in pieces");
+    // Numbers that stand for something else are no papers.
+    assert_eq!(found("1 10.1000/a\n2 10.1000/b"), ["doi:10.1000/a", "doi:10.1000/b"]);
+    assert_eq!(found("Smith J, 2019, 10.1000/a"), ["doi:10.1000/a"]);
+    let mut list = "My papers\n\n10.1000/a\nSmith J. A title. 2019;12345:7.\n".to_owned();
+    assert_eq!(
+        read(list.as_bytes()).unwrap().skipped,
+        ["Line 1 has no identifier: \"My papers\"", "Line 4 has no identifier: \"Smith J. A title. 2019;12345:7.\""]
+    );
+    list.push_str(&"A line.\n".repeat(30));
+    let told = read(list.as_bytes()).unwrap().skipped;
+    assert_eq!((told.len(), told[20].as_str()), (21, "12 more lines have no identifier."));
 }
 
 #[test]

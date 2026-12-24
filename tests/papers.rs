@@ -438,3 +438,12 @@ fn hostile_files_end_quickly_and_in_plain_words() {
         }
     }
 }
+
+#[test]
+fn time_counts_from_the_start_of_the_reading() {
+    use pdf::engine::{Limits, read_here};
+    let file = std::fs::read(format!("{}/tests/data/papers/list-hanging-labels.pdf", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    // The clock of a browser counts from 1970.
+    let d = read_here(file, &Limits::default(), Some(std::sync::Arc::new(|| 1.8e12))).unwrap();
+    assert_eq!((d.pages.len(), d.stopped), (3, None));
+}

@@ -59,6 +59,11 @@ fn scans_lists_in_order_without_repeats() {
     let ids = Id::scan("PMID 111111, 222222; doi:10.1000/a, PMC333 and again doi 10.1000/A");
     assert_eq!(ids, [Id::Pmid(111111), Id::Pmid(222222), Id::Doi("10.1000/a".into()), Id::Pmcid(333)]);
     assert_eq!(Id::scan("111111\n222222 333333"), [Id::Pmid(111111), Id::Pmid(222222), Id::Pmid(333333)]);
+    let doi = || Id::Doi("10.1000/a".into());
+    assert_eq!(Id::scan("PMID 111111, 10.1000/a"), [Id::Pmid(111111), doi()], "10 is not a number of its own");
+    assert_eq!(Id::scan("PMID 3190 10.1000/a"), [Id::Pmid(3190), doi()]);
+    assert_eq!(Id::scan("PMID 111111, 10."), [Id::Pmid(111111), Id::Pmid(10)]);
+    assert_eq!(Id::scan("PMID 31903910.1"), [Id::Pmid(31903910)], "the number of a version is not the start of a DOI");
     assert!(Id::scan("In 2019, 45 patients were enrolled").is_empty(), "ordinary numbers are not PMIDs");
 }
 
@@ -536,6 +541,16 @@ mod records {
     }
 
     #[test]
+    fn a_later_record_can_join_two_before_it() {
+        let (first, second) = (w("One", &[Id::Pmid(7)], Source::PubMed), w("Two", &[Id::Doi("10.1/a".into())], Source::Crossref));
+        let other = w("Three", &[Id::Pmid(8)], Source::PubMed);
+        let both = w("One", &[Id::Pmid(7), Id::Doi("10.1/a".into())], Source::EuropePmc);
+        let (works, places) = merge_places([first.clone(), second, other.clone(), both, other, first]);
+        assert_eq!(works.iter().map(|w| w.title.as_str()).collect::<Vec<_>>(), ["One", "Three"]);
+        assert_eq!(places, [0, 0, 1, 0, 1, 0]);
+    }
+
+    #[test]
     fn a_different_doi_is_a_different_work() {
         let t = "A long enough title about heart failure outcomes";
         assert_eq!(
@@ -601,6 +616,47 @@ fn records_that_say_little_are_joined_only_when_all_of_it_agrees() {
     };
     assert!(same(&chapter("The heart"), &chapter("The Heart")) && !same(&chapter("The heart"), &chapter("The kidney")));
     assert_eq!(Work::default().fingerprint(), None);
+}
+
+#[test]
+fn a_check_of_references_is_told_in_sentences() {
+    use litgraph::refs::{Audit, Use};
+    use litgraph::words;
+    let mut u = Use { mentions: 3, pages: vec![2, 3, 5], sections: vec!["Methods".into(), "Results".into()], ..Default::default() };
+    assert_eq!(words::cited(&u), "Cited 3 times, on pages 2-3, 5, in Methods; Results.");
+    u = Use { mentions: 1, pages: vec![4], ..Default::default() };
+    assert_eq!(words::cited(&u), "Cited 1 time, on page 4.");
+    assert_eq!(words::cited(&Use::default()), "Not cited in the text.");
+    let missing = (1..=1_012).map(|n| (format!("[{n}]"), format!("As shown [{n}].")));
+    let told = words::audit(&Audit {
+        never_cited: vec![1, 2, 3, 9],
+        repeated: vec![(9, 2)],
+        not_in_list: missing.collect(),
+        ..Default::default()
+    });
+    assert_eq!(told[..2], ["In the list but not cited in the text: 1-3, 9.", "Listed twice: 9 repeats 2."]);
+    assert_eq!(told[2], "Cited but not in the list: \"[1]\" in: As shown [1].");
+    assert_eq!((told.len(), told[12].as_str()), (13, "Cited but not in the list: 1,002 more."), "what is left out is counted");
+    let told = words::audit(&Audit { uses: vec![Use::default()], ..Default::default() });
+    assert_eq!(told, ["No citation was recognised in the text, so it is not known which references are cited."]);
+}
+
+#[test]
+fn one_paper_is_not_spoken_of_as_many() {
+    use litgraph::chain::Linked;
+    use litgraph::model::{Source, Work};
+    use litgraph::words::{self, Reasons};
+    assert_eq!(words::started(1, 89), "Started from 1 paper. Its links lead to 89 papers.");
+    assert_eq!(words::started(2, 1), "Started from 2 papers. Their links lead to 1 paper.");
+    let links = words::links(Source::ICite, true, [1, 1], [1, 1], &[]).text;
+    assert_eq!(links, "NIH iCite, citing papers: 1 link for 1 of 1 paper.");
+    let found = Linked { id: 5, cites: vec![1], cited_by: vec![1], ..Default::default() };
+    let why = |own: &[i32]| {
+        let own = own.iter().copied().collect();
+        Reasons::Chain { list: [(5, found.clone())].into(), own, names: Vec::new() }.of(&Work { id: Some(5), ..Default::default() }).0
+    };
+    assert_eq!(why(&[1]), ["Links: cites your paper; cited by your paper"]);
+    assert_eq!(why(&[1, 2]), ["Links: cites 1 of your 2 papers; cited by 1 of your 2 papers"]);
 }
 
 #[test]
