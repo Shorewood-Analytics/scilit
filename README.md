@@ -1,6 +1,10 @@
 # scilit
 
-scilit
+Finds, fetches, reads and files scientific and scholarly papers. One Rust library does the work; the command
+line, the web page, the REST service and the MCP server for assistants are thin layers over it.
+
+The first version of the tool is in [`litgraph/`](litgraph/ABOUT.md). The library at the root replaces it
+step by step.
 
 ## Checks
 

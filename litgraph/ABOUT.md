@@ -1,8 +1,13 @@
-# litgraph: the first version, kept for reference
+# litgraph: the first version
 
-This branch holds the first version of the literature tool with its history. It was moved here from another
-repository on 24 December 2026. It is not meant to be merged: the library on `main` takes over its tested parts
-one module at a time.
+This folder holds the first version of the literature tool with its history. It was moved here from another
+repository on 24 December 2026.
+
+It stands outside the Cargo package at the root of this repository, so the checks of this repository do not
+build it. The library at the root takes over its tested parts one module at a time. What has moved is deleted
+here, until this folder is empty.
+
+To build it: `cd litgraph && cargo build`.
 
 ## What is here
 
@@ -21,4 +26,4 @@ one module at a time.
   build). The linter and the tests were not run again after them.
 - It needs a PostgreSQL database.
 - The PDF files that the tests of the PDF reader read are not here, because this repository holds no PDFs.
-  `tests/data/README.md` names the open articles the pages came from. Tests that read these files fail here.
+  `tests/data/README.md` names the open articles the pages came from. Tests that read these files fail.
