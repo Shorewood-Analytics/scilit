@@ -1,7 +1,7 @@
 # Local development only. Credentials here are not secrets.
 services:
   db:
-    image: postgres:17
+    image: postgres:19
     environment:
       POSTGRES_USER: app
       POSTGRES_PASSWORD: app
